@@ -65,7 +65,7 @@ import {
   totalsByKind,
 } from "./lib/procs";
 import { detectLocalHostId } from "./lib/machine-target";
-import { DashboardHistory } from "./lib/dashboard-history";
+import { DashboardHistory, dashboardPointFromMetricPoint } from "./lib/dashboard-history";
 import { applyRelief, buildPlan, type RelieveConfig } from "./lib/relieve";
 import {
   Store,
@@ -94,6 +94,14 @@ import {
   padBytes,
 } from "./lib/format";
 import { levelLabel } from "./lib/ui";
+import {
+  HISTORY_DEFAULT_RANGE_MS,
+  buildActivitySpec,
+  buildOverviewSpec,
+  buildServicesSpec,
+  buildThreadsSpec,
+} from "./lib/ui-builder";
+import type { UiNode } from "./lib/ui-spec";
 
 export const rpcContract = defineRpcContract(rpcShape);
 
@@ -1331,6 +1339,74 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  /**
+   * Generative-UI spec for the panel's observability tabs (additive RPC
+   * `uiSpec`). Read-only: reuses the exact overview/history/metrics/monitors
+   * read paths (snapshot cache included), triggers no new sampling beyond a
+   * remote snapshot the overview path would also take, and never calls
+   * makePlan. Relief and Settings get no spec: their execution/saving paths
+   * stay handwritten in the frontend.
+   */
+  async function buildUiSpec(
+    tab: "overview" | "threads" | "services" | "log",
+    machine: string | undefined,
+    rangeMsInput: number | undefined,
+  ): Promise<UiNode> {
+    const config = await readConfig();
+    const target = await resolveRpcTarget(machine);
+    const rangeMs = rangeMsInput ?? HISTORY_DEFAULT_RANGE_MS;
+
+    if (tab === "services") {
+      if (target.kind === "remote") {
+        return {
+          kind: "text",
+          body: `Service monitors are probes that run on this machine, so they are read-only while ${target.name} is selected. Switch back to This machine to add, pause, or delete monitors.`,
+          size: "base",
+        };
+      }
+      return buildServicesSpec({ monitors: store.monitorsWithUptime() });
+    }
+
+    const machineKey = target.kind === "remote" ? target.hostId : "local";
+    const snap =
+      target.kind === "remote"
+        ? await snapshotRemote(config, target.hostId, target.name)
+        : await snapshot(config);
+
+    if (tab === "threads") {
+      return buildThreadsSpec(snap.threads.slice(0, 20));
+    }
+    if (tab === "log") {
+      // Remote overviews carry no local guard events, exactly as today.
+      return buildActivitySpec(target.kind === "remote" ? [] : store.events(40));
+    }
+
+    const historyPoints = target.kind === "remote" ? [] : store.history();
+    let metricPoints = null;
+    let historyMeta: { resolutionMs: number; source: "raw" | "rollup" | "merged" } | null = null;
+    if (rangeMs !== HISTORY_DEFAULT_RANGE_MS) {
+      const series = store.metricsHistory(machineKey, rangeMs, 400);
+      metricPoints = series.points;
+      historyMeta = { resolutionMs: series.resolutionMs, source: series.source };
+    }
+    const dashboardPoints =
+      rangeMs === HISTORY_DEFAULT_RANGE_MS
+        ? dashboardHistory.points(machineKey)
+        : (metricPoints ?? []).map(dashboardPointFromMetricPoint);
+    return buildOverviewSpec({
+      pressure: snap.pressure,
+      historyPoints,
+      metricPoints,
+      historyMeta,
+      dashboardPoints,
+      byKind: totalsByKind(snap.consumers),
+      consumers: snap.consumers.slice(0, 40),
+      rangeMs,
+      machineName: snap.machineName,
+      samplingSource: snap.samplingSource,
+    });
+  }
+
   function record(
     pressure: Pressure,
     action: GuardEvent["action"],
@@ -1746,6 +1822,12 @@ export default async function plugin(bb: BbPluginApi) {
       return result;
     },
     restoreThrottle: () => restoreThrottle(),
+    uiSpec: async (input) => ({
+      // JSON round-trip strips any undefined optional fields a builder may
+      // have left on nodes; the RPC serializer rejects undefined values.
+      spec: JSON.parse(JSON.stringify(await buildUiSpec(input.tab, input.machine, input.rangeMs))),
+      generatedAtMs: Date.now(),
+    }),
   });
 
   /* ---------------- the guard ---------------- */

@@ -10,14 +10,16 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { HistoryChart, PressureBand, StatTile } from "@/components/meter";
-import { AttributionNote, ConsumerList, EmptyState, KindBand } from "@/components/consumers";
-import { Dashboard } from "@/components/dashboard";
+import { PressureBand, StatTile } from "@/components/meter";
+import { EmptyState } from "@/components/consumers";
+import { GenuiRenderer } from "@/components/genui-renderer";
+import { HISTORY_DEFAULT_RANGE_MS } from "@/lib/ui-builder";
+import type { UiAction, UiNode } from "@/lib/ui-spec";
 import { ReliefPanel } from "@/components/relief-panel";
 import { ServicesPanel } from "@/components/services-panel";
 import { SettingsPanel } from "@/components/settings-panel";
 import { publishRailReading, railIcon } from "@/components/rail-icon";
-import { formatAgo, formatBytes, formatPercent } from "@/lib/format";
+import { formatBytes, formatPercent } from "@/lib/format";
 import { levelIcon, levelTone, toneFill, toneText, toneTrack } from "@/lib/ui";
 import type { MachineRef, Overview, Plan, Pressure, ReliefResult } from "@/lib/contract";
 import type { rpcContract } from "./server";
@@ -75,6 +77,63 @@ function useOverview(machineId: string) {
   useRealtime("pressure", load);
 
   return { data, error, reload: load };
+}
+
+/** Tabs whose observability surface is a server-built UI spec. Relief and
+ * Settings stay handwritten: relief execution and settings saving are never
+ * spec-driven, so they get no uiSpec. Services fetches its own spec inside
+ * ServicesPanel (it also owns the handwritten forms around the cards). */
+type SpecTab = "overview" | "threads" | "log";
+
+/**
+ * Generative-UI spec for one observability tab, on the same cadence as
+ * useOverview: 30 s poll while visible, realtime pressure refetch, and a
+ * clean slate on machine/tab/range switch so one machine's spec is never
+ * shown under another's label. Background refetches keep the last spec.
+ */
+function useUiSpec(tab: SpecTab | null, machineId: string, rangeMs: number): {
+  spec: UiNode | null;
+  error: string | null;
+  reload: () => void;
+} {
+  const rpc = useRpc<typeof rpcContract>();
+  const [spec, setSpec] = useState<UiNode | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    if (tab === null) return;
+    rpc
+      .call("uiSpec", {
+        tab,
+        rangeMs,
+        ...(machineId === "local" ? {} : { machine: machineId }),
+      })
+      .then(
+        (next) => {
+          setSpec(next.spec);
+          setError(null);
+        },
+        (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)),
+      );
+  }, [rpc, tab, machineId, rangeMs]);
+
+  useEffect(() => {
+    setSpec(null);
+    setError(null);
+  }, [tab, machineId, rangeMs]);
+
+  useEffect(() => {
+    if (tab === null) return;
+    load();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    }, OVERVIEW_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [load, tab]);
+
+  useRealtime("pressure", load);
+
+  return { spec, error, reload: load };
 }
 
 /* ------------------------------------------------------------------ */
@@ -141,61 +200,6 @@ function GuardBanner({
   );
 }
 
-function ActivityLog({ overview }: { overview: Overview }) {
-  if (overview.events.length === 0) {
-    return (
-      <div className="px-4 pt-3 md:px-5">
-        <Card className="p-4">
-          <EmptyState
-            icon="ScrollText"
-            title="The guard has not had to do anything"
-            body="Every threshold crossing and every automatic action lands here, with the numbers that triggered it."
-          />
-        </Card>
-      </div>
-    );
-  }
-  return (
-    <div className="px-4 pt-3 md:px-5">
-      <Card className="p-4">
-        <div className="flex items-baseline justify-between gap-3">
-          <h2 className="text-sm font-medium">Activity</h2>
-          <span className="text-xs tabular-nums text-muted-foreground">
-            {overview.events.length} events
-          </span>
-        </div>
-        <ul className="mt-1 divide-y divide-border">
-          {overview.events.map((event) => {
-            const tone = levelTone(event.level);
-            return (
-              <li key={event.id} className="flex items-start gap-3 py-2">
-            <Icon
-              name={levelIcon(event.level)}
-              className={cn("mt-0.5 size-4 shrink-0", toneText[tone])}
-            />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-baseline justify-between gap-3">
-                <span className="text-sm capitalize">{event.action}</span>
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {formatAgo(event.atMs)}
-                </span>
-              </div>
-              <p className="text-xs text-muted-foreground">{event.detail}</p>
-              <p className="text-[11px] tabular-nums text-muted-foreground">
-                {formatBytes(event.headroomBytes)} headroom ·{" "}
-                {formatPercent(event.usedFraction, 1)} used
-                {event.bytesFreed > 0 ? ` · ${formatBytes(event.bytesFreed)} released` : ""}
-              </p>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      </Card>
-    </div>
-  );
-}
-
 function BallastPage() {
   const rpc = useRpc<typeof rpcContract>();
   const [machines, setMachines] = useState<MachineRef[]>([
@@ -205,6 +209,16 @@ function BallastPage() {
   const { data, error, reload } = useOverview(selectedMachineId);
   const downMonitors = useMonitorDownCount();
   const [tab, setTab] = useState<Tab>("overview");
+  // One range drives both the headroom chart and the dashboard sparklines in
+  // the overview spec (default 6h, the old charts' default view).
+  const [rangeMs, setRangeMs] = useState(HISTORY_DEFAULT_RANGE_MS);
+  const specTab: SpecTab | null =
+    tab === "overview" || tab === "threads" || tab === "log" ? tab : null;
+  const { spec, error: specError, reload: reloadSpec } = useUiSpec(
+    specTab,
+    selectedMachineId,
+    rangeMs,
+  );
   const [plan, setPlan] = useState<Plan | null>(null);
   const [result, setResult] = useState<ReliefResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -258,6 +272,33 @@ function BallastPage() {
     [rpc, reload, refreshPlan, isRemote],
   );
 
+  // Spec buttons only ever carry whitelisted actions. Range/tab/refresh and
+  // plan-refresh are owned here; monitor actions are owned by ServicesPanel
+  // (its spec never renders at page level), so they are ignored here.
+  const handleSpecAction = useCallback(
+    (action: UiAction) => {
+      switch (action.type) {
+        case "range":
+          setRangeMs(action.rangeMs);
+          break;
+        case "tab":
+          setTab(action.tab);
+          break;
+        case "refresh":
+          reload();
+          reloadSpec();
+          break;
+        case "plan-refresh":
+          refreshPlan();
+          break;
+        case "monitor-toggle":
+        case "monitor-edit":
+          break;
+      }
+    },
+    [reload, reloadSpec, refreshPlan],
+  );
+
   if (error !== null) {
     return (
       <EmptyState
@@ -272,7 +313,6 @@ function BallastPage() {
   }
 
   const { pressure } = data;
-  const consumerTotal = data.byKind.reduce((sum, row) => sum + row.bytes, 0);
 
   const selectedMachine = machines.find((machine) => machine.id === selectedMachineId);
 
@@ -340,43 +380,18 @@ function BallastPage() {
       </nav>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {tab === "overview" ? (
-          <>
-            <HistoryChart history={data.history} pressure={pressure} machineId={selectedMachineId} />
-            <Dashboard machineId={selectedMachineId} pressure={pressure} />
-            <KindBand byKind={data.byKind} total={consumerTotal} />
-            <ConsumerList
-              title="Largest consumers"
-              hint="grouped by process tree"
-              consumers={data.consumers}
-              emptyMessage="Nothing above the reporting floor."
-            />
-            <AttributionNote />
-          </>
-        ) : null}
-
-        {tab === "threads" ? (
-          data.threads.length === 0 ? (
-            <div className="px-4 pt-3 md:px-5">
-              <Card className="p-4">
-                <EmptyState
-                  icon="MessageSquare"
-                  title="No BB thread is holding memory"
-                  body="Processes are matched to threads by their worktree path and argv. Nothing running right now belongs to a thread."
-                />
-              </Card>
+        {/* Overview / Threads / Activity render from the server-built UI spec.
+            PressureBand above stays the handwritten pinned safety header;
+            the spec renders everything that scrolls under it. */}
+        {specTab !== null ? (
+          spec === null ? (
+            <div className="px-4 pt-3 text-sm text-destructive md:px-5">
+              {specError ?? "Reading memory…"}
             </div>
           ) : (
-            <>
-              <ConsumerList
-                title="Memory by BB thread"
-                hint="worktree paths matched to threads"
-                consumers={data.threads}
-                emptyMessage="No thread-owned processes."
-                showComposition
-              />
-              <AttributionNote />
-            </>
+            <div className="pb-4">
+              <GenuiRenderer spec={spec} onAction={handleSpecAction} />
+            </div>
           )
         ) : null}
 
@@ -406,8 +421,6 @@ function BallastPage() {
         {tab === "services" ? (
           <ServicesPanel isRemote={isRemote} machineName={data.machineName} />
         ) : null}
-
-        {tab === "log" ? <ActivityLog overview={data} /> : null}
 
         {tab === "settings" ? (
           <SettingsPanel

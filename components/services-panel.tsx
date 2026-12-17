@@ -5,13 +5,12 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
-import { EmptyState } from "@/components/consumers";
 import { cn } from "@/lib/utils";
-import { formatAgo } from "@/lib/format";
-import { toneBorder, toneFill, toneText, type Tone } from "@/lib/ui";
-import type { MonitorState, MonitorStripPoint, MonitorWithUptime } from "@/lib/contract";
+import { toneText } from "@/lib/ui";
+import { GenuiRenderer } from "@/components/genui-renderer";
+import type { UiAction, UiNode } from "@/lib/ui-spec";
+import type { MonitorStripPoint, MonitorWithUptime } from "@/lib/contract";
 
 /**
  * Local view type: the backend worker is adding `strip90` (90 daily buckets)
@@ -34,15 +33,22 @@ import type { rpcContract } from "../server";
 
 const SERVICES_POLL_MS = 30_000;
 
-const STATE_META: Record<MonitorState, { label: string; tone: Tone; icon: string }> = {
-  up: { label: "Up", tone: "good", icon: "CircleCheck" },
-  down: { label: "Down", tone: "critical", icon: "AlertTriangle" },
-  paused: { label: "Paused", tone: "neutral", icon: "Info" },
-  pending: { label: "Pending", tone: "neutral", icon: "Info" },
-};
-
-function formatUptime(percent: number | null): string {
-  return percent === null ? "--" : `${percent.toFixed(1)}%`;
+/**
+ * Clone a monitor card spec dropping the buttons `remove` rejects. The shell
+ * uses this to hide Pause while editing and Edit/Pause while a delete
+ * confirmation is open, exactly as the old handwritten MonitorCard did; the
+ * spec itself is a snapshot and knows nothing about shell state.
+ */
+function filterMonitorButtons(node: UiNode, remove: (action: UiAction) => boolean): UiNode {
+  if (node.kind === "card" || node.kind === "row" || node.kind === "stack") {
+    return {
+      ...node,
+      children: node.children
+        .map((child) => filterMonitorButtons(child, remove))
+        .filter((child) => !(child.kind === "button" && remove(child.action))),
+    };
+  }
+  return node;
 }
 
 function errorMessage(cause: unknown): string {
@@ -212,191 +218,6 @@ function MonitorEditForm({
   );
 }
 
-function MonitorCard({
-  view,
-  busy,
-  confirmingDelete,
-  editing,
-  editError,
-  onToggle,
-  onDeleteRequest,
-  onDeleteConfirm,
-  onDeleteCancel,
-  onEditToggle,
-  onEditSave,
-}: {
-  view: MonitorView;
-  busy: boolean;
-  confirmingDelete: boolean;
-  editing: boolean;
-  editError: string | null;
-  onToggle: () => void;
-  onDeleteRequest: () => void;
-  onDeleteConfirm: () => void;
-  onDeleteCancel: () => void;
-  onEditToggle: () => void;
-  onEditSave: (draft: MonitorDraft) => void;
-}) {
-  const { monitor, state } = view;
-  const meta = STATE_META[state];
-  const downCount = monitor.consecutiveFailures;
-  const stripSummary = `${monitor.name}: ${state}, 24h uptime ${formatUptime(view.uptime24h)}, last checked ${formatAgo(view.lastCheckedAtMs)}`;
-  const strip90 = view.strip90 !== undefined && view.strip90.length > 0 ? view.strip90 : null;
-  const strip90Summary =
-    strip90 === null
-      ? null
-      : `${monitor.name}: last 90 days, ${strip90.filter((point) => point.ok === true).length} ok days, ${strip90.filter((point) => point.ok === false).length} failed days, ${strip90.filter((point) => point.ok === null).length} days without a probe`;
-  return (
-    <Card className="p-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-sm font-medium">{monitor.name}</span>
-            <span
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium",
-                toneBorder[meta.tone],
-                toneText[meta.tone],
-              )}
-            >
-              <Icon name={meta.icon} className="size-3.5" aria-hidden />
-              {meta.label}
-              {state === "down" && downCount > 0 ? ` · ${downCount} failures` : null}
-            </span>
-          </div>
-          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={monitor.url}>
-            {monitor.url}
-          </p>
-        </div>
-        <span className="flex shrink-0 items-center gap-1.5">
-          {confirmingDelete ? null : (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                aria-pressed={editing}
-                aria-label={`Edit ${monitor.name}`}
-                onClick={onEditToggle}
-              >
-                Edit
-              </Button>
-              {editing ? null : (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  aria-label={`${monitor.enabled ? "Pause" : "Resume"} ${monitor.name}`}
-                  onClick={onToggle}
-                >
-                  {monitor.enabled ? "Pause" : "Resume"}
-                </Button>
-              )}
-            </>
-          )}
-          {confirmingDelete ? (
-            <>
-              <Button
-                type="button"
-                size="sm"
-                variant="destructive"
-                disabled={busy}
-                aria-label={`Confirm delete ${monitor.name}`}
-                onClick={onDeleteConfirm}
-              >
-                Confirm delete
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                aria-label={`Cancel delete ${monitor.name}`}
-                onClick={onDeleteCancel}
-              >
-                Cancel
-              </Button>
-            </>
-          ) : editing ? null : (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={busy}
-              aria-label={`Delete ${monitor.name}`}
-              onClick={onDeleteRequest}
-            >
-              Delete
-            </Button>
-          )}
-        </span>
-      </div>
-
-      <div className="mt-3 flex items-center gap-2">
-        <span className="w-6 shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-          24h
-        </span>
-        <div className="flex min-w-0 flex-1 gap-[2px]" role="img" aria-label={stripSummary}>
-          {view.strip60.map((point, index) => (
-            <div
-              key={index}
-              className={cn(
-                "h-4 min-w-0 flex-1 rounded-[2px]",
-                point.ok === null ? "bg-muted-foreground/15" : toneFill[point.ok ? "good" : "critical"],
-              )}
-              title={`${new Date(point.atMs).toLocaleString()} · ${
-                point.ok === null ? "no probe" : point.ok ? "ok" : "failed"
-              }`}
-            />
-          ))}
-        </div>
-      </div>
-
-      {strip90 === null ? null : (
-        <div className="mt-1.5 flex items-center gap-2">
-          <span className="w-6 shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-            90d
-          </span>
-          <div className="flex min-w-0 flex-1 gap-[2px]" role="img" aria-label={strip90Summary ?? undefined}>
-            {strip90.map((point, index) => (
-              <div
-                key={index}
-                className={cn(
-                  "h-2 min-w-0 flex-1 rounded-[2px]",
-                  point.ok === null ? "bg-muted-foreground/15" : toneFill[point.ok ? "good" : "critical"],
-                )}
-                title={`${new Date(point.atMs).toLocaleDateString()} · ${
-                  point.ok === null ? "no probe" : point.ok ? "ok" : "failed"
-                }`}
-              />
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
-        <span>
-          {view.lastLatencyMs === null ? "--" : `${view.lastLatencyMs} ms`}
-          {" · "}
-          {formatAgo(view.lastCheckedAtMs)}
-        </span>
-        <span>24h uptime {formatUptime(view.uptime24h)}</span>
-        <span>7d uptime {formatUptime(view.uptime7d)}</span>
-        <span>every {monitor.intervalSec}s</span>
-        <span>
-          status {monitor.expectedMin}-{monitor.expectedMax}
-        </span>
-      </div>
-
-      {editing ? (
-        <MonitorEditForm view={view} busy={busy} errorText={editError} onCancel={onEditToggle} onSave={onEditSave} />
-      ) : null}
-    </Card>
-  );
-}
-
 export function ServicesPanel({
   isRemote,
   machineName,
@@ -406,6 +227,7 @@ export function ServicesPanel({
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [monitors, setMonitors] = useState<MonitorView[]>([]);
+  const [spec, setSpec] = useState<UiNode | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -428,6 +250,12 @@ export function ServicesPanel({
         setMonitors(result.monitors as MonitorView[]);
         setLoadError(null);
       },
+      (cause: unknown) => setLoadError(errorMessage(cause)),
+    );
+    // Monitor cards are spec-rendered; the handwritten shell keeps the add
+    // form, the edit form, and the two-step delete confirm around them.
+    rpc.call("uiSpec", { tab: "services" }).then(
+      (result) => setSpec(result.spec),
       (cause: unknown) => setLoadError(errorMessage(cause)),
     );
   }, [rpc, isRemote]);
@@ -516,18 +344,29 @@ export function ServicesPanel({
     );
   };
 
-  const toggle = (view: MonitorView) => {
-    setBusyId(view.monitor.id);
-    rpc.call("monitorsToggle", { id: view.monitor.id, enabled: !view.monitor.enabled }).then(
-      () => {
-        setBusyId(null);
-        load();
-      },
-      (cause: unknown) => {
-        setBusyId(null);
-        setLoadError(errorMessage(cause));
-      },
-    );
+  // The only actions a services spec can carry. Toggle goes through the
+  // existing monitorsToggle RPC and refreshes both data and spec; edit opens
+  // the existing handwritten edit form below that monitor's card.
+  const handleSpecAction = (action: UiAction) => {
+    if (action.type === "monitor-toggle") {
+      setBusyId(action.monitorId);
+      rpc.call("monitorsToggle", { id: action.monitorId, enabled: action.enabled }).then(
+        () => {
+          setBusyId(null);
+          load();
+        },
+        (cause: unknown) => {
+          setBusyId(null);
+          setLoadError(errorMessage(cause));
+        },
+      );
+      return;
+    }
+    if (action.type === "monitor-edit") {
+      toggleEdit(action.monitorId);
+      return;
+    }
+    if (action.type === "refresh") load();
   };
 
   const remove = (id: number) => {
@@ -640,14 +479,10 @@ export function ServicesPanel({
         </form>
       </Card>
 
-      {monitors.length === 0 ? (
-        <Card className="p-4">
-          <EmptyState
-            icon="Globe"
-            title="No service monitors yet"
-            body="Add your first monitor above. Ballast probes it from this machine on your interval (minimum 30 seconds) and keeps the last 90 days of probe history for the uptime figures."
-          />
-        </Card>
+      {spec === null ? (
+        <p className="px-1 text-sm text-muted-foreground">Loading monitors…</p>
+      ) : monitors.length === 0 ? (
+        <GenuiRenderer spec={spec} bare onAction={handleSpecAction} />
       ) : (
         <>
           <div className="flex items-baseline justify-between gap-2 px-1">
@@ -656,22 +491,95 @@ export function ServicesPanel({
               <span className={cn("text-xs tabular-nums", toneText.critical)}>{downCount} down</span>
             ) : null}
           </div>
-          {monitors.map((view) => (
-            <MonitorCard
-              key={view.monitor.id}
-              view={view}
-              busy={busyId === view.monitor.id}
-              confirmingDelete={confirmDeleteId === view.monitor.id}
-              editing={editingId === view.monitor.id}
-              editError={editingId === view.monitor.id ? editError : null}
-              onToggle={() => toggle(view)}
-              onDeleteRequest={() => setConfirmDeleteId(view.monitor.id)}
-              onDeleteConfirm={() => remove(view.monitor.id)}
-              onDeleteCancel={() => setConfirmDeleteId(null)}
-              onEditToggle={() => toggleEdit(view.monitor.id)}
-              onEditSave={(draft) => saveEdit(view, draft)}
-            />
-          ))}
+          {monitors.map((view, index) => {
+            const id = view.monitor.id;
+            const editing = editingId === id;
+            const confirmingDelete = confirmDeleteId === id;
+            const cardNode =
+              spec.kind === "stack" &&
+              spec.children[index] !== undefined &&
+              spec.children[index].kind === "card" &&
+              spec.children[index].title === view.monitor.name
+                ? spec.children[index]
+                : undefined;
+            const filtered =
+              cardNode === undefined
+                ? undefined
+                : filterMonitorButtons(cardNode, (action) =>
+                    (action.type === "monitor-toggle" || action.type === "monitor-edit") &&
+                    action.monitorId === id &&
+                    ((editing && action.type === "monitor-toggle") || confirmingDelete),
+                  );
+            return (
+              <div key={id} className="space-y-2">
+                {filtered !== undefined ? (
+                  <GenuiRenderer
+                    spec={filtered}
+                    bare
+                    onAction={handleSpecAction}
+                    disabledForAction={(action) =>
+                      busyId !== null &&
+                      (action.type === "monitor-toggle" || action.type === "monitor-edit") &&
+                      action.monitorId === busyId
+                    }
+                  />
+                ) : null}
+                {editing ? (
+                  <Card className="p-4">
+                    <MonitorEditForm
+                      view={view}
+                      busy={busyId === id}
+                      errorText={editError}
+                      onCancel={() => toggleEdit(id)}
+                      onSave={(draft) => saveEdit(view, draft)}
+                    />
+                  </Card>
+                ) : null}
+                {confirmingDelete ? (
+                  <Card className="p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm">Delete {view.monitor.name}?</span>
+                      <span className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          disabled={busyId === id}
+                          aria-label={`Confirm delete ${view.monitor.name}`}
+                          onClick={() => remove(id)}
+                        >
+                          Confirm delete
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={busyId === id}
+                          aria-label={`Cancel delete ${view.monitor.name}`}
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          Cancel
+                        </Button>
+                      </span>
+                    </div>
+                  </Card>
+                ) : editing ? null : (
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={busyId === id}
+                      aria-label={`Delete ${view.monitor.name}`}
+                      onClick={() => setConfirmDeleteId(id)}
+                    >
+                      Delete
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </>
       )}
     </div>

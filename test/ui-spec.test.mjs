@@ -1,0 +1,436 @@
+/**
+ * Generative-UI spec: schema bounds, pure builder mapping onto the same
+ * values/tones the handwritten panel displayed, and the action whitelist.
+ */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  SPEC_MAX_DEPTH,
+  countNodes,
+  specDepth,
+  uiActionSchema,
+  uiNodeSchema,
+  validateSpecDepth,
+} from "../lib/ui-spec.ts";
+import {
+  HISTORY_DEFAULT_RANGE_MS,
+  buildActivitySpec,
+  buildOverviewSpec,
+  buildServicesSpec,
+  buildThreadsSpec,
+} from "../lib/ui-builder.ts";
+import { formatBytes, formatPercent } from "../lib/format.ts";
+
+const NOW = 1_700_000_000_000;
+
+function pressureFixture(overrides = {}) {
+  return {
+    level: "warn",
+    reason: "fixture",
+    signals: [],
+    thresholds: { watchPercent: 70, warnPercent: 85, criticalPercent: 95, minHeadroomGb: 1, swapRateMbPerMin: 10 },
+    sample: {
+      atMs: NOW,
+      totalBytes: 1000,
+      freeBytes: 0,
+      appBytes: 500,
+      wiredBytes: 0,
+      compressedBytes: 100,
+      cachedFileBytes: 0,
+      purgeableBytes: 0,
+      headroomBytes: 400,
+      usedBytes: 600,
+      swapTotalBytes: 0,
+      swapUsedBytes: 50,
+      swapInRate: 0,
+      swapOutRate: 0,
+      compressionRatio: 2,
+      kernelPressure: null,
+      temp: { cpuCelsius: null, gpuCelsius: null, source: null },
+      ...overrides.sample,
+    },
+    ...Object.fromEntries(Object.entries(overrides).filter(([key]) => key !== "sample")),
+  };
+}
+
+function consumerFixture(overrides = {}) {
+  return {
+    id: "c1",
+    label: "fleet worker",
+    detail: "node · python",
+    kind: "agent",
+    bytes: 800,
+    processCount: 3,
+    rootPid: 42,
+    parentPid: 1,
+    pids: [42, 43, 44],
+    ageSeconds: 120,
+    cpuPercent: 5,
+    threadId: "thr_1",
+    threadTitle: "Fleet8 w1",
+    port: null,
+    ...overrides,
+  };
+}
+
+function dashboardFixture(overrides = {}) {
+  return [
+    { atMs: NOW - 60_000, cpuUsedPercent: 10, memUsedPercent: 50, load1: 1, tempCelsius: 70, thermalPressure: null, gpuTempCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null },
+    { atMs: NOW, cpuUsedPercent: 20, memUsedPercent: 50, load1: 1, tempCelsius: 70, thermalPressure: null, gpuTempCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null },
+    ...(overrides.extra ?? []),
+  ];
+}
+
+function overviewInput(overrides = {}) {
+  return {
+    pressure: pressureFixture(),
+    historyPoints: [
+      { atMs: NOW - 120_000, usedBytes: 700, headroomBytes: 300, swapUsedBytes: 0, compressedBytes: 0 },
+      { atMs: NOW - 60_000, usedBytes: 600, headroomBytes: 400, swapUsedBytes: 0, compressedBytes: 0 },
+      { atMs: NOW, usedBytes: 500, headroomBytes: 500, swapUsedBytes: 0, compressedBytes: 0 },
+    ],
+    dashboardPoints: dashboardFixture(),
+    byKind: [
+      { kind: "agent", bytes: 600, count: 2 },
+      { kind: "system", bytes: 400, count: 1 },
+    ],
+    consumers: [consumerFixture()],
+    ...overrides,
+  };
+}
+
+function walk(node, visit) {
+  visit(node);
+  if (node.kind === "card" || node.kind === "row" || node.kind === "stack") {
+    for (const child of node.children) walk(child, visit);
+  }
+}
+
+function collect(spec, kind) {
+  const found = [];
+  walk(spec, (node) => {
+    if (node.kind === kind) found.push(node);
+  });
+  return found;
+}
+
+function monitorFixture(overrides = {}) {
+  const strip60 = Array.from({ length: 60 }, (_, i) => ({ atMs: NOW - i * 1000, ok: i % 10 === 0 ? null : i % 7 === 0 ? false : true }));
+  const strip90 = Array.from({ length: 90 }, (_, i) => ({ atMs: NOW - i * 86_400_000, ok: i === 0 ? false : null }));
+  return {
+    monitor: {
+      id: 7,
+      name: "Homelab health",
+      url: "https://nas.local/health",
+      intervalSec: 60,
+      expectedMin: 200,
+      expectedMax: 399,
+      timeoutSec: 10,
+      enabled: true,
+      createdAtMs: NOW - 86_400_000,
+      lastStatusCode: 500,
+      lastLatencyMs: 123,
+      lastOk: false,
+      consecutiveFailures: 3,
+      downSinceMs: NOW - 180_000,
+    },
+    state: "down",
+    uptime24h: 90,
+    uptime7d: null,
+    strip60,
+    strip90,
+    lastLatencyMs: 123,
+    lastCheckedAtMs: NOW - 60_000,
+    ...overrides,
+  };
+}
+
+/* ---------------- schema ---------------- */
+
+test("ui-spec: a valid spec parses and round-trips", () => {
+  const spec = {
+    kind: "stack",
+    children: [
+      {
+        kind: "card",
+        title: "Headroom",
+        children: [
+          { kind: "metric", label: "Used", value: "60.0%", tone: "warn" },
+          { kind: "button", label: "6h", action: { type: "range", rangeMs: 21_600_000 }, variant: "secondary" },
+        ],
+      },
+    ],
+  };
+  const parsed = uiNodeSchema.safeParse(spec);
+  assert.equal(parsed.success, true);
+  assert.deepEqual(parsed.data, spec);
+});
+
+test("builder overview: spec survives JSON round-trip with no undefined fields", () => {
+  // compressionRatio <= 1 exercises the omitted-note path; the RPC
+  // serializer rejects undefined values anywhere in the result.
+  const spec = buildOverviewSpec(
+    overviewInput({ pressure: pressureFixture({ sample: { compressionRatio: 1 } }) }),
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(spec)), spec);
+});
+
+test("ui-spec: unknown node kinds are rejected at any depth", () => {
+  assert.equal(uiNodeSchema.safeParse({ kind: "script", body: "alert(1)" }).success, false);
+  assert.equal(
+    uiNodeSchema.safeParse({ kind: "card", children: [{ kind: "html", body: "<b>x</b>" }] }).success, false,
+  );
+});
+
+test("ui-spec: depth budget rejects over-deep trees and accepts in-budget ones", () => {
+  const nest = (depth) =>
+    depth === 1 ? { kind: "text", body: "leaf" } : { kind: "stack", children: [nest(depth - 1)] };
+  assert.equal(validateSpecDepth(nest(SPEC_MAX_DEPTH), SPEC_MAX_DEPTH), true);
+  assert.equal(validateSpecDepth(nest(SPEC_MAX_DEPTH + 1)), false);
+  assert.equal(specDepth(nest(3)), 3);
+});
+
+test("ui-spec: countNodes is exact on a fixture tree", () => {
+  const spec = {
+    kind: "stack",
+    children: [
+      { kind: "card", children: [{ kind: "metric", label: "a", value: "1" }, { kind: "pill", text: "Up" }] },
+      { kind: "text", body: "note" },
+    ],
+  };
+  assert.equal(countNodes(spec), 5);
+  assert.equal(countNodes({ kind: "divider" }), 1);
+});
+
+test("ui-spec: action union rejects unknown types and malformed monitor actions", () => {
+  assert.equal(uiActionSchema.safeParse({ type: "relieve", ids: ["x"] }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "monitor-toggle", enabled: false }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "monitor-toggle", monitorId: 3 }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "monitor-edit" }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "monitor-toggle", monitorId: 3, enabled: false }).success, true);
+  assert.equal(uiActionSchema.safeParse({ type: "plan-refresh" }).success, true);
+});
+
+test("ui-spec: chart alignment and strip caps are enforced", () => {
+  const base = { kind: "chart", chartKind: "area", labels: ["a", "b"], series: [{ name: "H", values: [1, 2] }] };
+  assert.equal(uiNodeSchema.safeParse(base).success, true);
+  assert.equal(
+    uiNodeSchema.safeParse({ ...base, series: [{ name: "H", values: [1, 2, 3] }] }).success,
+    false,
+  );
+  assert.equal(
+    uiNodeSchema.safeParse({ kind: "strip", label: "90d", values: Array(91).fill(true), ariaLabel: "x" }).success,
+    false,
+  );
+  assert.equal(
+    uiNodeSchema.safeParse({ kind: "strip", label: "90d", values: Array(90).fill(null), ariaLabel: "x" }).success,
+    true,
+  );
+});
+
+/* ---------------- overview builder ---------------- */
+
+test("builder overview: metric nodes carry the pressure values in panel formatting", () => {
+  const spec = buildOverviewSpec(overviewInput());
+  const metrics = Object.fromEntries(collect(spec, "metric").map((node) => [node.label, node]));
+  assert.equal(metrics.Used.value, formatPercent(600 / 1000, 1));
+  assert.equal(metrics.Headroom.value, formatBytes(400));
+  assert.equal(metrics.Used.tone, "warn"); // levelTone("warn")
+  assert.equal(metrics.Compressed.note, "2.0x squeeze");
+});
+
+test("builder overview: chart series aligns with labels and carries the level tone", () => {
+  const spec = buildOverviewSpec(overviewInput());
+  const charts = collect(spec, "chart");
+  assert.equal(charts.length, 1);
+  assert.equal(charts[0].chartKind, "area");
+  assert.equal(charts[0].tone, "warn");
+  assert.deepEqual(charts[0].series[0].values, [300, 400, 500]);
+  assert.equal(charts[0].labels.length, charts[0].series[0].values.length);
+});
+
+test("builder overview: exactly one active range button across the four ranges", () => {
+  const spec = buildOverviewSpec(overviewInput());
+  const buttons = collect(spec, "button").filter((node) => node.action.type === "range");
+  assert.deepEqual(
+    buttons.map((node) => node.action.rangeMs),
+    [3_600_000, 21_600_000, 86_400_000, 604_800_000],
+  );
+  const active = buttons.filter((node) => node.variant === "secondary");
+  assert.equal(active.length, 1);
+  assert.equal(active[0].action.rangeMs, HISTORY_DEFAULT_RANGE_MS);
+});
+
+test("builder overview: non-default range uses filtered metric points and marks that range active", () => {
+  const spec = buildOverviewSpec(
+    overviewInput({
+      rangeMs: 86_400_000,
+      metricPoints: [
+        { atMs: NOW - 60_000, cpuUsedPercent: 1, memUsedPercent: 40, load1: null, headroomBytes: 100, swapUsedBytes: null, compressedBytes: null, cpuCelsius: null, gpuCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null },
+        { atMs: NOW - 30_000, cpuUsedPercent: 2, memUsedPercent: 41, load1: null, headroomBytes: null, swapUsedBytes: null, compressedBytes: null, cpuCelsius: null, gpuCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null },
+        { atMs: NOW, cpuUsedPercent: 3, memUsedPercent: 42, load1: null, headroomBytes: 300, swapUsedBytes: null, compressedBytes: null, cpuCelsius: null, gpuCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null },
+      ],
+      historyMeta: { resolutionMs: 1_500_000, source: "rollup" },
+      dashboardPoints: [],
+    }),
+  );
+  const charts = collect(spec, "chart");
+  assert.deepEqual(charts[0].series[0].values, [100, 300]);
+  const active = collect(spec, "button").filter((node) => node.action.type === "range" && node.variant === "secondary");
+  assert.equal(active.length, 1);
+  assert.equal(active[0].action.rangeMs, 86_400_000);
+  const texts = collect(spec, "text").map((node) => node.body);
+  assert.ok(texts.some((body) => body.includes("25m rollups")), `expected resolution note in ${texts}`);
+});
+
+test("builder overview: sparklines carry latest values and padded temp range", () => {
+  const spec = buildOverviewSpec(overviewInput());
+  const sparks = Object.fromEntries(collect(spec, "sparkline").map((node) => [node.label, node]));
+  assert.equal(sparks.CPU.latest, "20.0%");
+  assert.deepEqual(sparks.CPU.values, [10, 20]);
+  assert.equal(sparks.CPU.min, 0);
+  assert.equal(sparks.Memory.latest, "50.0%");
+  assert.equal(sparks.Temperature.latest, "70.0°C");
+  assert.equal(sparks.Temperature.min, 68);
+  assert.equal(sparks.Temperature.max, 72);
+});
+
+test("builder overview: byKind and consumers rows preserve bytes, percents and bars", () => {
+  const spec = buildOverviewSpec(overviewInput());
+  const rowsNodes = collect(spec, "rows");
+  const kinds = rowsNodes.find((node) => node.rows.some((row) => row.label === "Agents"));
+  assert.deepEqual(
+    kinds.rows.map((row) => [row.label, row.valueText]),
+    [
+      ["Agents", "600 B · 60%"],
+      ["System", "400 B · 40%"],
+    ],
+  );
+  const consumers = rowsNodes.find((node) => node.title === "Largest consumers");
+  assert.equal(consumers.rows[0].valueText, formatBytes(800));
+  assert.equal(consumers.rows[0].barPercent, 100);
+  assert.ok(consumers.rows[0].sub.includes("3 procs"), consumers.rows[0].sub);
+});
+
+test("builder overview: fewer than two history points yields no chart", () => {
+  const spec = buildOverviewSpec(overviewInput({ historyPoints: [] }));
+  assert.equal(collect(spec, "chart").length, 0);
+  const texts = collect(spec, "text").map((node) => node.body);
+  assert.ok(texts.includes("Collecting history…"));
+});
+
+/* ---------------- threads / activity builders ---------------- */
+
+test("builder threads: composition caption and empty state", () => {
+  const spec = buildThreadsSpec([consumerFixture()]);
+  const rows = collect(spec, "rows")[0];
+  assert.equal(rows.title, "Memory by BB thread");
+  assert.ok(rows.rows[0].sub.startsWith("node · python"), rows.rows[0].sub);
+
+  const empty = buildThreadsSpec([]);
+  assert.equal(empty.kind, "card");
+  assert.equal(empty.title, "No BB thread is holding memory");
+});
+
+test("builder activity: rows carry action, age, tone and the stats line", () => {
+  const spec = buildActivitySpec(
+    [
+      {
+        id: 1,
+        atMs: NOW - 120_000,
+        level: "warn",
+        headroomBytes: 400,
+        usedFraction: 0.6,
+        action: "relieved",
+        detail: "Released fleet workers",
+        bytesFreed: 100,
+        threadId: null,
+      },
+    ],
+    { nowMs: NOW },
+  );
+  assert.equal(spec.kind, "rows");
+  assert.equal(spec.hint, "1 events");
+  const [row] = spec.rows;
+  assert.equal(row.label, "Relieved");
+  assert.equal(row.valueText, "2m ago");
+  assert.equal(row.tone, "warn");
+  assert.ok(row.sub.startsWith("Released fleet workers "));
+  assert.ok(row.sub.includes("400 B headroom · 60.0% used · 100 B released"), row.sub);
+
+  const empty = buildActivitySpec([], { nowMs: NOW });
+  assert.equal(empty.title, "The guard has not had to do anything");
+});
+
+/* ---------------- services builder ---------------- */
+
+test("builder services: pill, metrics, strips and whitelisted buttons per monitor", () => {
+  const view = monitorFixture();
+  const spec = buildServicesSpec({ monitors: [view], nowMs: NOW });
+  assert.equal(spec.kind, "stack");
+  const [card] = spec.children;
+  assert.equal(card.kind, "card");
+  assert.equal(card.title, "Homelab health");
+
+  const pills = collect(card, "pill");
+  assert.equal(pills[0].text, "Down · 3 failures");
+  assert.equal(pills[0].tone, "critical");
+
+  const metrics = Object.fromEntries(collect(card, "metric").map((node) => [node.label, node]));
+  assert.equal(metrics.Latency.value, "123 ms");
+  assert.equal(metrics.Latency.note, "1m ago");
+  assert.equal(metrics["Uptime 24h"].value, "90.0%");
+  assert.equal(metrics["Uptime 7d"].value, "--");
+  assert.equal(metrics.Interval.value, "60s");
+  assert.equal(metrics.Status.value, "200-399");
+
+  const strips = collect(card, "strip");
+  assert.equal(strips.length, 2);
+  assert.deepEqual(strips[0].values, view.strip60.map((point) => point.ok));
+  assert.equal(strips[0].values.length, 60);
+  assert.deepEqual(strips[1].values, view.strip90.map((point) => point.ok));
+  assert.equal(strips[1].values.length, 90);
+  assert.ok(strips[0].values.includes(null));
+
+  const buttons = collect(card, "button");
+  assert.deepEqual(
+    buttons.map((node) => node.action),
+    [
+      { type: "monitor-edit", monitorId: 7 },
+      { type: "monitor-toggle", monitorId: 7, enabled: false },
+    ],
+  );
+  assert.equal(buttons[1].label, "Pause");
+});
+
+test("builder services: empty monitor list renders the empty card", () => {
+  const spec = buildServicesSpec({ monitors: [], nowMs: NOW });
+  assert.equal(spec.kind, "card");
+  assert.equal(spec.title, "No service monitors yet");
+});
+
+/* ---------------- cross-builder guarantees ---------------- */
+
+test("every builder output parses, fits depth, and only emits whitelisted button actions", () => {
+  const outputs = [
+    buildOverviewSpec(overviewInput()),
+    buildOverviewSpec(overviewInput({ historyPoints: [], consumers: [] })),
+    buildThreadsSpec([consumerFixture()]),
+    buildThreadsSpec([]),
+    buildActivitySpec(
+      [{ id: 1, atMs: NOW, level: "ok", headroomBytes: 1, usedFraction: 0.5, action: "observed", detail: "d", bytesFreed: 0, threadId: null }],
+      { nowMs: NOW },
+    ),
+    buildServicesSpec({ monitors: [monitorFixture()], nowMs: NOW }),
+    buildServicesSpec({ monitors: [], nowMs: NOW }),
+  ];
+  const whitelist = new Set(["range", "tab", "refresh", "monitor-toggle", "monitor-edit", "plan-refresh"]);
+  for (const spec of outputs) {
+    assert.equal(uiNodeSchema.safeParse(spec).success, true, JSON.stringify(spec).slice(0, 200));
+    assert.equal(validateSpecDepth(spec), true);
+    for (const button of collect(spec, "button")) {
+      assert.ok(whitelist.has(button.action.type), `unexpected action ${button.action.type}`);
+      assert.notEqual(button.label, "Delete");
+    }
+  }
+});
