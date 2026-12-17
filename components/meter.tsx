@@ -239,7 +239,7 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
       </div>
 
       <div className="mt-3 flex items-center justify-between gap-3 sm:hidden">
-        <div className="min-w-0 truncate text-xs text-muted-foreground">
+        <div className="min-w-0 text-xs leading-snug text-muted-foreground">
           <span className={cn("font-semibold tabular-nums", toneText[tone])}>{formatBytes(sample.headroomBytes)}</span>{" "}
           headroom
           {sample.swapInRate > 0 ? (

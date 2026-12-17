@@ -435,6 +435,21 @@ test("every builder output parses, fits depth, and only emits whitelisted button
   }
 });
 
+test("builder overview: each sparkline gets its own card and quiet consumers skip the bar chart", () => {
+  const spec = buildOverviewSpec(overviewInput({ consumers: [consumerFixture({ bytes: 10 })] }));
+  const cards = collect(spec, "card");
+  const sparkCards = cards.filter((card) => collect(card, "sparkline").length > 0);
+  assert.ok(sparkCards.length >= 3, `expected per-sparkline cards, got ${sparkCards.length}`);
+  for (const card of sparkCards) {
+    assert.equal(collect(card, "sparkline").length, 1);
+  }
+  const barCard = cards.find((card) => card.title === "Largest consumers (RAM)");
+  assert.ok(barCard !== undefined);
+  assert.equal(collect(barCard, "chart").length, 0);
+  const texts = collect(barCard, "text").map((node) => node.body).join(" ");
+  assert.match(texts, /No large consumers right now/);
+});
+
 test("builder overview: donut, bar chart and High now card render, axis labels are short times", () => {
   const spec = buildOverviewSpec(
     overviewInput({
