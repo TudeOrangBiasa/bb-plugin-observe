@@ -41,9 +41,11 @@ import { sampleMemory, type RateCursor } from "./lib/memory";
 import {
   GoCoreError,
   classifyGoCore,
+  goLiveGroupToRows,
   goProcessesToRows,
   goSampleToMemorySample,
   groupGoCore,
+  liveGroupGoCore,
   sampleGoCore,
 } from "./lib/gocore";
 import { DEFAULT_THRESHOLDS, evaluatePressure, usedFraction } from "./lib/pressure";
@@ -565,36 +567,62 @@ export default async function plugin(bb: BbPluginApi) {
     if (snapshotInFlight !== null) return snapshotInFlight;
 
     snapshotInFlight = (async () => {
-      const [pressure, rawRows, { titles, pathsByThread }] = await Promise.all([
+      const [pressure, { titles, pathsByThread }] = await Promise.all([
         // The guard passes its tier-1 pressure so a non-ok tick does not
         // sample twice (see the tick call site); every other caller samples
         // here as before. SNAPSHOT_TTL_MS already serves a cached snapshot
         // (with its pressure) for 4 s on the default path.
         sharedPressure ?? readPressure(config),
-        readProcessRows(config),
         readThreadTitles(),
       ]);
-      const rows = attributeByPath(rawRows, pathsByThread);
-      // Grouping runs in the Go core when configured, exactly like the
-      // classify read above: same rows in, same Consumer shape out, and
-      // any Go failure warns once and falls back to the TypeScript
-      // grouping in lib/procs.ts. totalsByKind stays TypeScript over
-      // whichever consumers were chosen (cheap sum, overview path only).
-      let consumers: Consumer[];
-      let threads: Consumer[];
+      let rows: ProcessRow[] = [];
+      let consumers: Consumer[] = [];
+      let threads: Consumer[] = [];
+      // Preferred Go path: one spawn classifies, attributes by path, and
+      // groups (`classify --group`, catalog on stdin). Any failure there
+      // (old binary without the flag included) warns once and falls back
+      // to the slice-2 path: classify spawn + TS attributeByPath + group
+      // spawn. totalsByKind stays TypeScript over whichever consumers were
+      // chosen (cheap sum, overview path only).
+      let liveGrouped = false;
       if (config.goCore) {
         try {
-          const grouped = await groupGoCore(rows, titles);
+          const grouped = await liveGroupGoCore(titles, pathsByThread);
+          const mapped = goLiveGroupToRows(grouped);
+          if (
+            mapped.length === 0 ||
+            !Array.isArray(grouped.consumers) ||
+            !Array.isArray(grouped.threads)
+          ) {
+            throw new GoCoreError(
+              "ballast-core classify --group returned an empty or incomplete process table",
+            );
+          }
+          rows = mapped;
           consumers = grouped.consumers;
           threads = grouped.threads;
+          liveGrouped = true;
         } catch (cause) {
           warnGoCoreOnce(cause);
+        }
+      }
+      if (!liveGrouped) {
+        const rawRows = await readProcessRows(config);
+        rows = attributeByPath(rawRows, pathsByThread);
+        if (config.goCore) {
+          try {
+            const grouped = await groupGoCore(rows, titles);
+            consumers = grouped.consumers;
+            threads = grouped.threads;
+          } catch (cause) {
+            warnGoCoreOnce(cause);
+            consumers = groupConsumers(rows, titles);
+            threads = groupByThread(consumers, titles);
+          }
+        } else {
           consumers = groupConsumers(rows, titles);
           threads = groupByThread(consumers, titles);
         }
-      } else {
-        consumers = groupConsumers(rows, titles);
-        threads = groupByThread(consumers, titles);
       }
       const value: Snapshot = {
         pressure,

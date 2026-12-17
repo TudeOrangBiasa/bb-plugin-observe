@@ -39,7 +39,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ballast-core <sample|classify|group> [flags]")
 	fmt.Fprintln(os.Stderr, "  sample   read /proc/meminfo totals, print pressure tier JSON")
-	fmt.Fprintln(os.Stderr, "  classify read ps stdin (--stdin/--file) or live /proc, print processes by RSS")
+	fmt.Fprintln(os.Stderr, "  classify read ps stdin (--stdin/--file) or live /proc, print processes by RSS; --group (live only) also attributes by path from a stdin {titles,paths} catalog and prints rows+consumers/threads/byKind")
 	fmt.Fprintln(os.Stderr, "  group    read {rows,titles,minBytes} JSON on stdin, print consumers/threads/byKind")
 }
 
@@ -156,12 +156,16 @@ func runClassify(args []string) error {
 	filePath := fs.String("file", "", "read ps output from this file instead of stdin")
 	procRoot := fs.String("proc-root", "/proc", "proc root for live mode")
 	topN := fs.Int("top", 20, "keep top N processes by RSS after sorting (0 = all)")
+	groupLive := fs.Bool("group", false, "live mode only: attribute by path and group in this spawn, reading a {titles,paths} JSON catalog from stdin")
 	minRSS := fs.Int64("min-rss-bytes", 0, "drop processes below this RSS before sorting")
 	protectedPortsText := fs.String("protected-ports", "", "protected ports text, e.g. \"3000,8080-8090\" (policy.ts parsePorts)")
 	var exemptList stringList
 	fs.Var(&exemptList, "exempt-pattern", "substring that exempts a process (repeatable; authorize() exempt check)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *groupLive && (*useStdin || *filePath != "") {
+		return fmt.Errorf("--group is live-only: it cannot be combined with --stdin or --file (use the group subcommand for ps-mode grouping)")
 	}
 	if *useStdin && *filePath != "" {
 		return fmt.Errorf("--stdin and --file are mutually exclusive")
@@ -198,6 +202,18 @@ func runClassify(args []string) error {
 	ports := parsePorts(*protectedPortsText)
 	for i := range rows {
 		rows[i] = enrichRow(rows[i], ports, exemptList)
+	}
+
+	if *groupLive {
+		// Live-only is enforced above, so rows here are the live /proc read
+		// and stdin is free for the {titles, paths} catalog. Attribution and
+		// grouping run in this same spawn; see livegroup.go.
+		cfg, err := readLiveGroupConfig(os.Stdin)
+		if err != nil {
+			return err
+		}
+		out := computeLiveGroup(rows, cfg, *minRSS, *topN)
+		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 
 	var total int64
