@@ -28,6 +28,9 @@ type MemorySample struct {
 	KernelPressure   *string `json:"kernelPressure"` // always null on Linux, as in sampleLinux
 	// AvailableBytes is an alias for HeadroomBytes (MemAvailable) for shim convenience.
 	AvailableBytes int64 `json:"availableBytes"`
+	// Cpu is set by the sample command (cpu.go); additive, omitempty so
+	// the pure memory builders keep their previous JSON shape in tests.
+	Cpu *CpuSample `json:"cpu,omitempty"`
 }
 
 // parseMeminfo mirrors lib/memory.ts parseMeminfo: "Key: N kB" -> bytes (N*1024), keys lowercased.

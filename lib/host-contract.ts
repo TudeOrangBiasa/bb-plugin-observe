@@ -13,6 +13,7 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   consumerSchema,
+  cpuSampleSchema,
   pressureLevelSchema,
   processKindSchema,
   processSchema,
@@ -36,6 +37,14 @@ const sampleInputSchema = z
     prevSwapInPages: z.number().optional(),
     prevSwapOutPages: z.number().optional(),
     prevElapsedMs: z.number().optional(),
+    /**
+     * Previous /proc/stat counters as one space-separated string (the
+     * Go --prev-cpu form), elapsed window reuses prevElapsedMs. The
+     * darwin host entry forwards it to the Go binary, which ignores it
+     * (darwin percents come from `top`); it exists so a future Linux
+     * host entry needs no contract change.
+     */
+    prevCpu: z.string().optional(),
     /** Server goCore setting, forwarded: false forces the TS path in-host. */
     useGoCore: z.boolean().optional(),
   })
@@ -72,6 +81,8 @@ const sampleOutputSchema = z
     swapInPages: z.number().nullable(),
     swapOutPages: z.number().nullable(),
     pageSize: z.number().nullable(),
+    /** Additive CPU field (percents from `top`, loads, cores; counters null on darwin). */
+    cpu: cpuSampleSchema.nullable().optional(),
   })
   .strict();
 export type HostSampleOutput = z.infer<typeof sampleOutputSchema>;

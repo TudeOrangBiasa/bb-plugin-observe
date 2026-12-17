@@ -219,6 +219,45 @@ function capRows(rows: ProcessRow[]): { rows: ProcessRow[]; total: number; trunc
   return { rows: sorted.slice(0, HOST_ROWS_CAP), total: rows.length, truncated: true };
 }
 
+/** Go sample `cpu` object -> host contract cpu, or null when absent/misshapen. */
+function mapGoCpu(raw: unknown): HostSampleOutput["cpu"] {
+  if (raw === null || typeof raw !== "object") return null;
+  const cpu = raw as Record<string, unknown>;
+  const nullableNum = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  const countersRaw = cpu.counters;
+  const counters =
+    countersRaw !== null && typeof countersRaw === "object"
+      ? (() => {
+          const c = countersRaw as Record<string, unknown>;
+          const fields = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"] as const;
+          const values = fields.map((field) => nullableNum(c[field]));
+          if (values.some((value) => value === null)) return null;
+          return {
+            user: values[0] as number,
+            nice: values[1] as number,
+            system: values[2] as number,
+            idle: values[3] as number,
+            iowait: values[4] as number,
+            irq: values[5] as number,
+            softirq: values[6] as number,
+            steal: values[7] as number,
+          };
+        })()
+      : null;
+  return {
+    usedPercent: nullableNum(cpu.usedPercent),
+    userPercent: nullableNum(cpu.userPercent),
+    systemPercent: nullableNum(cpu.systemPercent),
+    idlePercent: nullableNum(cpu.idlePercent),
+    load1: nullableNum(cpu.load1),
+    load5: nullableNum(cpu.load5),
+    load15: nullableNum(cpu.load15),
+    cores: nullableNum(cpu.cores),
+    counters,
+  };
+}
+
 async function sampleViaGo(
   binPath: string,
   input: HostSampleInput,
@@ -249,6 +288,11 @@ async function sampleViaGo(
       "--prev-elapsed-ms",
       String(input.prevElapsedMs ?? 0),
     );
+  }
+  if (input.prevCpu !== undefined && input.prevCpu !== "") {
+    // Forwarded for contract parity; the darwin binary ignores it
+    // (its percents come from `top -l 2`, no cursor needed).
+    args.push("--prev-cpu", input.prevCpu, "--prev-cpu-elapsed-ms", String(input.prevElapsedMs ?? 0));
   }
   const { stdout } = await runGoBinary(binPath, args, {
     timeoutMs: GO_SAMPLE_TIMEOUT_MS,
@@ -304,6 +348,7 @@ async function sampleViaGo(
     swapInPages: typeof out.swapInPages === "number" ? out.swapInPages : null,
     swapOutPages: typeof out.swapOutPages === "number" ? out.swapOutPages : null,
     pageSize: typeof out.pageSize === "number" ? out.pageSize : null,
+    cpu: mapGoCpu(out.cpu),
   };
 }
 

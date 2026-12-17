@@ -20,7 +20,7 @@
  */
 import { exec } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { hostname, platform } from "node:os";
 import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -29,18 +29,22 @@ import {
   type Candidate,
   type Config as PanelConfig,
   type Consumer,
+  type CpuCounters,
   type GuardEvent,
+  type MachineRef,
   type Overview,
   type Plan,
   type Pressure,
   type PressureLevel,
   type ProcessRow,
+  type SamplingSource,
   type Thresholds,
 } from "./lib/contract";
 import { sampleMemory, type RateCursor } from "./lib/memory";
 import {
   GoCoreError,
   classifyGoCore,
+  formatCpuCounters,
   goLiveGroupToRows,
   goProcessesToRows,
   goSampleToMemorySample,
@@ -117,6 +121,11 @@ function renderPressure(pressure: Pressure): string {
     `  Headroom   ${padBytes(sample.headroomBytes)}  before the machine has to page`,
     `  Swap       ${padBytes(sample.swapUsedBytes)} of ${formatBytes(sample.swapTotalBytes)}` +
       (sample.swapInRate > 0 ? `  paging in ${formatRate(sample.swapInRate)}` : ""),
+    sample.cpu?.usedPercent !== null && sample.cpu?.usedPercent !== undefined
+      ? `  CPU        ${sample.cpu.usedPercent.toFixed(1)}% used` +
+        ` (user ${sample.cpu.userPercent?.toFixed(1) ?? "--"}% sys ${sample.cpu.systemPercent?.toFixed(1) ?? "--"}%` +
+        `, load1 ${sample.cpu.load1?.toFixed(2) ?? "--"})`
+      : `  CPU        --`,
   ];
   if (pressure.signals.length > 1) {
     lines.push("  Signals:");
@@ -299,6 +308,16 @@ export default async function plugin(bb: BbPluginApi) {
 
   let cursor: RateCursor | null = null;
   /**
+   * Previous /proc/stat counters for the local CPU delta, owned here
+   * exactly like the swap cursor: every Go/TS sample reply emits its
+   * current counters, we store them, and the next call passes them
+   * back with the elapsed window. Null until the first sample lands.
+   */
+  let prevCpuCounters: CpuCounters | null = null;
+  let prevCpuAtMs = 0;
+  /** Which local core answered the last real sample (for overview labels). */
+  let lastLocalSamplingSource: SamplingSource = "go-linux";
+  /**
    * Last reading, kept in memory for `contributeInstructions`.
    *
    * That callback is synchronous and runs on every thread start and turn
@@ -379,13 +398,23 @@ export default async function plugin(bb: BbPluginApi) {
       sampleSeconds: config.sampleSeconds,
       thresholds: config.thresholds,
       previous,
+      previousCpu:
+        prevCpuCounters !== null
+          ? { counters: prevCpuCounters, elapsedMs: Date.now() - prevCpuAtMs }
+          : null,
     });
+    lastLocalSamplingSource = "go-linux";
+    if (out.cpu?.counters !== null && out.cpu?.counters !== undefined) {
+      prevCpuCounters = out.cpu.counters;
+      prevCpuAtMs = out.atMs;
+    }
     if (current !== null) {
       cursor = {
         atMs: out.atMs,
         swapInPages: current.swapInPages,
         swapOutPages: current.swapOutPages,
         pageSize: 4096,
+        cpuCounters: prevCpuCounters,
       };
     }
     const sample = goSampleToMemorySample(out);
@@ -425,6 +454,11 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const { sample, cursor: next } = await sampleMemory(cursor);
     cursor = next;
+    lastLocalSamplingSource = platform() === "darwin" ? "ts-darwin" : "ts-linux";
+    if (next.cpuCounters !== null && next.cpuCounters !== undefined) {
+      prevCpuCounters = next.cpuCounters;
+      prevCpuAtMs = sample.atMs;
+    }
     const smoothed = {
       ...sample,
       swapInRate: smooth(recentSwapIn, sample.swapInRate),
@@ -524,9 +558,10 @@ export default async function plugin(bb: BbPluginApi) {
     threads: Consumer[];
     selfPids: Set<number>;
     titles: Map<string, string>;
-    /** Remote-only: enrolled machine name + which host core answered. */
+    /** Enrolled machine name ("local" snapshots: this host) + which core answered. */
     machineName?: string;
-    samplingSource?: "go-darwin" | "ts-darwin";
+    machineId?: string;
+    samplingSource?: SamplingSource;
   }
 
   /**
@@ -644,6 +679,9 @@ export default async function plugin(bb: BbPluginApi) {
         threads,
         selfPids: selfPids(rows),
         titles,
+        machineName: hostname(),
+        machineId: "local",
+        samplingSource: lastLocalSamplingSource,
       };
       snapshotCache = { at: Date.now(), value };
       return value;
@@ -684,16 +722,70 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error(`Machine name "${machine}" is ambiguous; pass a host id instead.`);
   }
 
-  /** Per-host swap-rate cursors and smoothing windows for remote samples. */
+  /**
+   * Panel machine switcher list: this machine first (labelled with the
+   * real server hostname), then every enrolled host via the same SDK
+   * list resolution uses, connected or not. Unreachable hosts stay
+   * selectable so the user sees the named remote error instead of a
+   * silently missing Mac; `reachable` carries the SDK status.
+   */
+  async function listMachines(): Promise<MachineRef[]> {
+    const local: MachineRef = {
+      id: "local",
+      name: `This machine (${hostname()})`,
+      local: true,
+      reachable: true,
+      status: "connected",
+    };
+    try {
+      const hosts = await bb.sdk.hosts.list();
+      return [
+        local,
+        ...hosts.map((host) => ({
+          id: host.id,
+          name: host.name,
+          local: false,
+          reachable: host.status === "connected",
+          status: host.status,
+        })),
+      ];
+    } catch (cause) {
+      bb.log.warn(
+        `could not list enrolled machines: ${cause instanceof Error ? cause.message : cause}`,
+      );
+      return [local];
+    }
+  }
+
+  /** RPC machine selector: omitted or "local" is this machine, anything else resolves as a host. */
+  async function resolveRpcTarget(
+    machine: string | undefined,
+  ): Promise<{ kind: "local" } | { kind: "remote"; hostId: string; name: string }> {
+    if (machine === undefined || machine.trim() === "" || machine.trim() === "local") {
+      return { kind: "local" };
+    }
+    const { hostId, name } = await resolveMachineHostId(machine);
+    return { kind: "remote", hostId, name };
+  }
+
+  /** Per-host swap-rate cursors, CPU counter strings, and smoothing windows for remote samples. */
   const remoteCursors = new Map<
     string,
-    { swapInPages: number; swapOutPages: number; atMs: number; inWindow: number[]; outWindow: number[] }
+    {
+      swapInPages: number;
+      swapOutPages: number;
+      atMs: number;
+      prevCpu: string | null;
+      cpuAtMs: number;
+      inWindow: number[];
+      outWindow: number[];
+    }
   >();
 
   function remoteSmooth(hostId: string, inRate: number, outRate: number): { inRate: number; outRate: number } {
     let entry = remoteCursors.get(hostId);
     if (entry === undefined) {
-      entry = { swapInPages: 0, swapOutPages: 0, atMs: 0, inWindow: [], outWindow: [] };
+      entry = { swapInPages: 0, swapOutPages: 0, atMs: 0, prevCpu: null, cpuAtMs: 0, inWindow: [], outWindow: [] };
       remoteCursors.set(hostId, entry);
     }
     return { inRate: smooth(entry.inWindow, inRate), outRate: smooth(entry.outWindow, outRate) };
@@ -726,6 +818,12 @@ export default async function plugin(bb: BbPluginApi) {
                 prevElapsedMs: Date.now() - entry.atMs,
               }
             : {}),
+          ...(entry !== undefined && entry.prevCpu !== null
+            ? {
+                prevCpu: entry.prevCpu,
+                prevElapsedMs: Date.now() - (entry.cpuAtMs > 0 ? entry.cpuAtMs : entry.atMs),
+              }
+            : {}),
         },
         { hostId },
       );
@@ -741,6 +839,11 @@ export default async function plugin(bb: BbPluginApi) {
       existing.swapInPages = out.swapInPages;
       existing.swapOutPages = out.swapOutPages;
       existing.atMs = out.atMs;
+    }
+    if (out.cpu?.counters !== null && out.cpu?.counters !== undefined) {
+      const existing = remoteCursorEntry(hostId);
+      existing.prevCpu = formatCpuCounters(out.cpu.counters);
+      existing.cpuAtMs = out.atMs;
     }
     const smoothed = remoteSmooth(hostId, out.swapInRate, out.swapOutRate);
     return {
@@ -761,6 +864,7 @@ export default async function plugin(bb: BbPluginApi) {
         swapOutRate: smoothed.outRate,
         compressionRatio: out.compressionRatio,
         kernelPressure: out.kernelPressure,
+        ...(out.cpu !== null && out.cpu !== undefined ? { cpu: out.cpu } : {}),
       },
       level: out.level,
       reason: out.reason,
@@ -772,7 +876,7 @@ export default async function plugin(bb: BbPluginApi) {
   function remoteCursorEntry(hostId: string) {
     let entry = remoteCursors.get(hostId);
     if (entry === undefined) {
-      entry = { swapInPages: 0, swapOutPages: 0, atMs: 0, inWindow: [], outWindow: [] };
+      entry = { swapInPages: 0, swapOutPages: 0, atMs: 0, prevCpu: null, cpuAtMs: 0, inWindow: [], outWindow: [] };
       remoteCursors.set(hostId, entry);
     }
     return entry;
@@ -832,6 +936,7 @@ export default async function plugin(bb: BbPluginApi) {
         selfPids: new Set<number>(),
         titles,
         machineName,
+        machineId: hostId,
         samplingSource: snap.samplingSource,
       };
       remoteSnapshotCache.set(hostId, { at: Date.now(), value });
@@ -1072,8 +1177,32 @@ export default async function plugin(bb: BbPluginApi) {
 
   /* ---------------- overview ---------------- */
 
-  async function buildOverview(): Promise<Overview> {
+  async function buildOverview(machine?: string): Promise<Overview> {
     const config = await readConfig();
+    const target = await resolveRpcTarget(machine);
+    if (target.kind === "remote") {
+      // Remote overview: pressure/consumers/threads/byKind from the
+      // enrolled machine only. plan stays null and makePlan is never
+      // called with a remote snapshot, so the local cached plan and
+      // candidates are untouched and relief can never act on remote
+      // rows (runRelief also re-authorizes against a fresh LOCAL
+      // snapshot, so a remote id would not validate anyway).
+      const snap = await snapshotRemote(config, target.hostId, target.name);
+      return {
+        pressure: snap.pressure,
+        consumers: snap.consumers.slice(0, 40),
+        threads: snap.threads.slice(0, 20),
+        byKind: totalsByKind(snap.consumers),
+        history: [],
+        events: [],
+        plan: null,
+        escalationUnconfigured: false,
+        hostname: snap.machineName ?? target.name,
+        machine: target.hostId,
+        machineName: target.name,
+        samplingSource: snap.samplingSource,
+      };
+    }
     const snap = await snapshot(config);
     const { plan } = await makePlan(config, snap);
     return {
@@ -1086,6 +1215,9 @@ export default async function plugin(bb: BbPluginApi) {
       plan,
       escalationUnconfigured: config.agentEscalation && config.escalationProjectId === null,
       hostname: hostname(),
+      machine: "local",
+      machineName: hostname(),
+      samplingSource: snap.samplingSource ?? lastLocalSamplingSource,
     };
   }
 
@@ -1185,10 +1317,19 @@ export default async function plugin(bb: BbPluginApi) {
       const rows = await bb.sdk.projects.list({ includePersonal: true });
       return { projects: rows.map((row) => ({ id: row.id, name: row.name })) };
     },
-    overview: () => buildOverview(),
-    // The sidebar chip and the homepage tile both call this on a timer. Neither
-    // needs a fresher answer than the guard already has.
-    pressure: async () => readPressure(await readConfig(), 5000),
+    machines: async () => ({ machines: await listMachines() }),
+    overview: (input) => buildOverview(input?.machine),
+    // The sidebar chip and the homepage tile both call this on a timer with
+    // no machine (local, served from the guard reading). The panel passes a
+    // machine only for an enrolled host, which samples remotely per call.
+    pressure: async (input) => {
+      const config = await readConfig();
+      const target = await resolveRpcTarget(input?.machine);
+      if (target.kind === "remote") {
+        return readPressureRemote(config, target.hostId, target.name);
+      }
+      return readPressure(config, 5000);
+    },
     async plan({ force }) {
       const config = await readConfig();
       if (cachedPlan !== null && force !== true && Date.now() - cachedPlan.builtAtMs < 15_000) {
@@ -1454,7 +1595,7 @@ export default async function plugin(bb: BbPluginApi) {
               return snapshotRemote(config, hostId, name);
             })();
       const lines = [renderPressure(snap.pressure)];
-      if (snap.machineName !== undefined) {
+      if (snap.machineId !== undefined && snap.machineId !== "local") {
         lines.push(
           "",
           `Machine: ${snap.machineName} (remote via bb.host, sampling: ${snap.samplingSource ?? "unknown"})`,
@@ -1595,14 +1736,14 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (json) {
             return asJson(
-              snap.machineName === undefined
+              (snap.machineId === undefined || snap.machineId === "local")
                 ? snap.pressure
                 : { ...snap.pressure, machine: snap.machineName, samplingSource: snap.samplingSource ?? null },
             );
           }
           const text = renderPressure(snap.pressure);
           return ok(
-            snap.machineName === undefined
+            (snap.machineId === undefined || snap.machineId === "local")
               ? text
               : `${text}\n  Machine    ${snap.machineName} (remote via bb.host, sampling: ${snap.samplingSource ?? "unknown"})`,
           );
@@ -1623,14 +1764,14 @@ export default async function plugin(bb: BbPluginApi) {
             return asJson({
               consumers: snap.consumers.slice(0, limit),
               threads: snap.threads.slice(0, limit),
-              ...(snap.machineName === undefined
+              ...((snap.machineId === undefined || snap.machineId === "local")
                 ? {}
                 : { machine: snap.machineName, samplingSource: snap.samplingSource ?? null }),
             });
           }
           return ok(
             [
-              ...(snap.machineName === undefined
+              ...((snap.machineId === undefined || snap.machineId === "local")
                 ? []
                 : [`Machine: ${snap.machineName} (remote via bb.host, sampling: ${snap.samplingSource ?? "unknown"})`, ""]),
               renderConsumers("Largest consumers", snap.consumers, limit),

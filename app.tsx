@@ -16,7 +16,7 @@ import { SettingsPanel } from "@/components/settings-panel";
 import { publishRailReading, railIcon } from "@/components/rail-icon";
 import { formatAgo, formatBytes, formatPercent } from "@/lib/format";
 import { levelIcon, levelTone, toneFill, toneText, toneTrack } from "@/lib/ui";
-import type { Overview, Plan, Pressure, ReliefResult } from "@/lib/contract";
+import type { MachineRef, Overview, Plan, Pressure, ReliefResult } from "@/lib/contract";
 import type { rpcContract } from "./server";
 
 /**
@@ -38,20 +38,28 @@ const RAIL_ICON = "ballast-rail";
 /* data                                                                */
 /* ------------------------------------------------------------------ */
 
-function useOverview() {
+function useOverview(machineId: string) {
   const rpc = useRpc<typeof rpcContract>();
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    rpc.call("overview").then(
+    // machine omitted = local, the default the guard and chips rely on.
+    rpc.call("overview", machineId === "local" ? {} : { machine: machineId }).then(
       (next) => {
         setData(next);
         setError(null);
       },
       (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)),
     );
-  }, [rpc]);
+  }, [rpc, machineId]);
+
+  // A machine switch must not keep showing the previous machine's numbers
+  // under the new label while the remote sample is in flight.
+  useEffect(() => {
+    setData(null);
+    setError(null);
+  }, [machineId]);
 
   useEffect(() => {
     load();
@@ -146,17 +154,36 @@ function ActivityLog({ overview }: { overview: Overview }) {
 
 function BallastPage() {
   const rpc = useRpc<typeof rpcContract>();
-  const { data, error, reload } = useOverview();
+  const [machines, setMachines] = useState<MachineRef[]>([
+    { id: "local", name: "This machine", local: true, reachable: true },
+  ]);
+  const [selectedMachineId, setSelectedMachineId] = useState<string>("local");
+  const { data, error, reload } = useOverview(selectedMachineId);
   const [tab, setTab] = useState<Tab>("overview");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [result, setResult] = useState<ReliefResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const isRemote =
+    selectedMachineId !== "local" ||
+    (data !== null && data.machine !== undefined && data.machine !== "local");
+
+  useEffect(() => {
+    rpc.call("machines").then(
+      (result) => {
+        if (result.machines.length > 0) setMachines(result.machines);
+      },
+      () => {
+        // Fall back to the local-only list already in state.
+      },
+    );
+  }, [rpc]);
 
   useEffect(() => {
     if (data !== null) setPlan(data.plan);
   }, [data]);
 
   const refreshPlan = useCallback(() => {
+    if (isRemote) return;
     setBusy(true);
     rpc.call("plan", { force: true }).then(
       (next) => {
@@ -165,10 +192,11 @@ function BallastPage() {
       },
       () => setBusy(false),
     );
-  }, [rpc]);
+  }, [rpc, isRemote]);
 
   const relieve = useCallback(
     (ids: string[], dryRun: boolean) => {
+      if (isRemote) return;
       setBusy(true);
       rpc.call("relieve", { ids, dryRun }).then(
         (next) => {
@@ -182,7 +210,7 @@ function BallastPage() {
         () => setBusy(false),
       );
     },
-    [rpc, reload, refreshPlan],
+    [rpc, reload, refreshPlan, isRemote],
   );
 
   if (error !== null) {
@@ -201,8 +229,36 @@ function BallastPage() {
   const { pressure } = data;
   const consumerTotal = data.byKind.reduce((sum, row) => sum + row.bytes, 0);
 
+  const selectedMachine = machines.find((machine) => machine.id === selectedMachineId);
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2 md:px-5">
+        <label className="text-xs font-medium text-muted-foreground" htmlFor="ballast-machine">
+          Machine
+        </label>
+        <select
+          id="ballast-machine"
+          value={selectedMachineId}
+          onChange={(event) => {
+            setSelectedMachineId(event.target.value);
+            setPlan(null);
+            setResult(null);
+          }}
+          className="h-7 w-56 max-w-full rounded-md border border-input bg-transparent px-2 text-xs"
+        >
+          {machines.map((machine) => (
+            <option key={machine.id} value={machine.id}>
+              {machine.name}
+              {machine.reachable === false ? " (unreachable)" : ""}
+            </option>
+          ))}
+        </select>
+        <span className="truncate text-xs text-muted-foreground">
+          {data.machineName ?? selectedMachine?.name}
+          {data.samplingSource !== undefined ? ` · ${data.samplingSource}` : ""}
+        </span>
+      </div>
       <PressureBand pressure={pressure} />
       <GuardBanner overview={data} onOpenSettings={() => setTab("settings")} />
 
@@ -267,13 +323,24 @@ function BallastPage() {
         ) : null}
 
         {tab === "relief" ? (
-          <ReliefPanel
-            plan={plan}
-            busy={busy}
-            result={result}
-            onRelieve={relieve}
-            onRefresh={refreshPlan}
-          />
+          isRemote ? (
+            <div className="px-4 py-6 md:px-5">
+              <p className="max-w-md text-sm text-muted-foreground">
+                Relief acts only on this machine. The consumers above are from{" "}
+                {data.machineName ?? "another machine"} (read-only via bb.host), so there is no
+                local relief plan to run against them. Switch back to This machine to free memory
+                here.
+              </p>
+            </div>
+          ) : (
+            <ReliefPanel
+              plan={plan}
+              busy={busy}
+              result={result}
+              onRelieve={relieve}
+              onRefresh={refreshPlan}
+            />
+          )
         ) : null}
 
         {tab === "log" ? <ActivityLog overview={data} /> : null}
@@ -322,7 +389,7 @@ function RailFeed() {
   const rpc = useRpc<typeof rpcContract>();
 
   const load = useCallback(() => {
-    rpc.call("pressure").then(
+    rpc.call("pressure", {}).then(
       (pressure: Pressure) => {
         const { sample } = pressure;
         publishRailReading({
@@ -357,7 +424,7 @@ function HomepageMemory() {
   const [pressure, setPressure] = useState<Pressure | null>(null);
 
   const load = useCallback(() => {
-    rpc.call("pressure").then(setPressure, () => {});
+    rpc.call("pressure", {}).then(setPressure, () => {});
   }, [rpc]);
 
   useEffect(() => {

@@ -16,9 +16,9 @@
  */
 import { exec } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { platform } from "node:os";
+import { cpus, platform } from "node:os";
 import { promisify } from "node:util";
-import type { MemorySample } from "./contract";
+import type { CpuCounters, CpuSample, MemorySample } from "./contract";
 
 const run = promisify(exec);
 
@@ -28,6 +28,8 @@ export interface RateCursor {
   swapInPages: number;
   swapOutPages: number;
   pageSize: number;
+  /** Previous /proc/stat aggregate counters (Linux TS fallback); null on darwin. */
+  cpuCounters?: CpuCounters | null;
 }
 
 export interface SampleResult {
@@ -93,6 +95,116 @@ export function swapCounters(pages: Map<string, number>): { swapInPages: number;
   return { swapInPages: pick("swapins", "pageins"), swapOutPages: pick("swapouts", "pageouts") };
 }
 
+/* ------------------------------------------------------------------ */
+/* CPU                                                                  */
+/*                                                                      */
+/* Stateless per call, like the swap cursor above: percents are a     */
+/* delta between this reading and the previous counters the caller    */
+/* stored. Linux formulas (also in go/ballast-core/cpu.go):           */
+/* userPercent includes nice, systemPercent is system+irq+softirq     */
+/* +steal, iowait counts as idle-side, usedPercent is user+system.    */
+/* No previous counters, zero elapsed, or a backwards counter yields  */
+/* null percents (the rate() rule), counters still emitted. Darwin    */
+/* has no cursor: `top -l 2` reports the second CPU usage line itself */
+/* over its own 1s window (about 1s extra on remote samples only).    */
+/* ------------------------------------------------------------------ */
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+type CpuPercents = Pick<CpuSample, "usedPercent" | "userPercent" | "systemPercent" | "idlePercent">;
+
+const NULL_CPU_PERCENTS: CpuPercents = {
+  usedPercent: null,
+  userPercent: null,
+  systemPercent: null,
+  idlePercent: null,
+};
+
+/** First aggregate `cpu` line of /proc/stat text (the `cpuN` lines are per-core). */
+export function parseProcStatCpu(text: string): CpuCounters | null {
+  for (const line of text.split("\n")) {
+    const fields = line.trim().split(/\s+/);
+    if (fields[0] !== "cpu" || fields.length < 9) continue;
+    const values = fields.slice(1, 9).map(Number);
+    if (values.some((value) => !Number.isFinite(value))) return null;
+    const [user, nice, system, idle, iowait, irq, softirq, steal] = values;
+    return { user, nice, system, idle, iowait, irq, softirq, steal };
+  }
+  return null;
+}
+
+/** Linux delta percents, or all null when the delta is not computable. */
+export function cpuPercentsFromCounters(
+  current: CpuCounters | null,
+  previous: CpuCounters | null | undefined,
+  elapsedMs: number,
+): CpuPercents {
+  if (current === null || previous === null || previous === undefined || elapsedMs <= 0) {
+    return NULL_CPU_PERCENTS;
+  }
+  const keys = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"] as const;
+  const deltas = new Map<(typeof keys)[number], number>();
+  let total = 0;
+  for (const key of keys) {
+    const delta = current[key] - previous[key];
+    if (delta < 0) return NULL_CPU_PERCENTS;
+    deltas.set(key, delta);
+    total += delta;
+  }
+  if (total <= 0) return NULL_CPU_PERCENTS;
+  const pct = (value: number): number => round1((value / total) * 100);
+  const userDelta = (deltas.get("user") ?? 0) + (deltas.get("nice") ?? 0);
+  const systemDelta =
+    (deltas.get("system") ?? 0) +
+    (deltas.get("irq") ?? 0) +
+    (deltas.get("softirq") ?? 0) +
+    (deltas.get("steal") ?? 0);
+  const idleDelta = (deltas.get("idle") ?? 0) + (deltas.get("iowait") ?? 0);
+  return {
+    usedPercent: pct(userDelta + systemDelta),
+    userPercent: pct(userDelta),
+    systemPercent: pct(systemDelta),
+    idlePercent: pct(idleDelta),
+  };
+}
+
+/** `top -l 2` output: percents from the SECOND "CPU usage:" line; nulls when absent. */
+export function parseTopCpu(text: string): CpuPercents {
+  const matches = [...text.matchAll(/CPU usage:\s*([\d.]+)%\s*user,\s*([\d.]+)%\s*sys,\s*([\d.]+)%\s*idle/g)];
+  if (matches.length < 2) return NULL_CPU_PERCENTS;
+  const [, userText, systemText, idleText] = matches[1];
+  const user = Number(userText);
+  const system = Number(systemText);
+  const idle = Number(idleText);
+  if (![user, system, idle].every(Number.isFinite)) return NULL_CPU_PERCENTS;
+  return {
+    usedPercent: round1(user + system),
+    userPercent: round1(user),
+    systemPercent: round1(system),
+    idlePercent: round1(idle),
+  };
+}
+
+/** Linux /proc/loadavg first three fields, or nulls. */
+export function parseLoadavgText(
+  text: string,
+): Pick<CpuSample, "load1" | "load5" | "load15"> {
+  const fields = text.trim().split(/\s+/).slice(0, 3).map(Number);
+  if (fields.length < 3 || fields.some((value) => !Number.isFinite(value))) {
+    return { load1: null, load5: null, load15: null };
+  }
+  return { load1: fields[0], load5: fields[1], load15: fields[2] };
+}
+
+/** Darwin `sysctl -n vm.loadavg`: "{ 1.23 4.56 7.89 }", or nulls. */
+export function parseVmLoadavg(text: string): Pick<CpuSample, "load1" | "load5" | "load15"> {
+  const match = /\{\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\}/.exec(text);
+  if (match === null) return { load1: null, load5: null, load15: null };
+  return { load1: Number(match[1]), load5: Number(match[2]), load15: Number(match[3]) };
+}
+
 function rate(current: number, previous: number, elapsedMs: number, pageSize: number): number {
   // A counter that went backwards means the machine rebooted or the cursor is
   // from a previous plugin load. Report nothing rather than a fabricated spike.
@@ -101,12 +213,23 @@ function rate(current: number, previous: number, elapsedMs: number, pageSize: nu
 }
 
 export async function sampleDarwin(previous: RateCursor | null): Promise<SampleResult> {
-  const [vmStat, sysctl] = await Promise.all([
+  // `top -l 2 -s 1` takes about a second by design (its second CPU line
+  // is the delta window); run it alongside reads that are instant so the
+  // sample only waits for the slowest of the three. A top failure must
+  // not fail the memory sample: cpu percents just go null.
+  const topPromise = run("/usr/bin/top -l 2 -s 1 -n 0", { timeout: 8000 })
+    .then((result) => result.stdout)
+    .catch(() => "");
+  const [vmStat, sysctl, topText] = await Promise.all([
     run("vm_stat", { timeout: 5000 }),
-    run("sysctl -n hw.memsize vm.swapusage kern.memorystatus_vm_pressure_level", { timeout: 5000 }),
+    run(
+      "sysctl -n hw.memsize vm.swapusage kern.memorystatus_vm_pressure_level vm.loadavg hw.logicalcpu",
+      { timeout: 5000 },
+    ),
+    topPromise,
   ]);
   const { pageSize, pages } = parseVmStat(vmStat.stdout);
-  const [memsizeLine, swapLine, pressureLine] = sysctl.stdout.split("\n");
+  const [memsizeLine, swapLine, pressureLine, loadavgLine, coresLine] = sysctl.stdout.split("\n");
 
   const get = (key: string): number => pages.get(key) ?? 0;
   const bytes = (key: string): number => get(key) * pageSize;
@@ -139,8 +262,10 @@ export async function sampleDarwin(previous: RateCursor | null): Promise<SampleR
     atMs: Date.now(),
     ...swapCounters(pages),
     pageSize,
+    cpuCounters: null,
   };
   const elapsedMs = previous === null ? 0 : cursor.atMs - previous.atMs;
+  const coresValue = Number(coresLine?.trim() ?? NaN);
 
   return {
     cursor,
@@ -165,6 +290,12 @@ export async function sampleDarwin(previous: RateCursor | null): Promise<SampleR
           : rate(cursor.swapOutPages, previous.swapOutPages, elapsedMs, pageSize),
       compressionRatio: compressorPages > 0 ? storedPages / compressorPages : 1,
       kernelPressure: parseKernelPressure(pressureLine ?? ""),
+      cpu: {
+        ...parseTopCpu(topText),
+        ...parseVmLoadavg(loadavgLine ?? ""),
+        cores: Number.isFinite(coresValue) && coresValue > 0 ? coresValue : null,
+        counters: null,
+      },
     },
   };
 }
@@ -180,9 +311,11 @@ export function parseMeminfo(text: string): Map<string, number> {
 }
 
 async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
-  const [meminfoText, vmstatText] = await Promise.all([
+  const [meminfoText, vmstatText, statText, loadavgText] = await Promise.all([
     readFile("/proc/meminfo", "utf8"),
     readFile("/proc/vmstat", "utf8").catch(() => ""),
+    readFile("/proc/stat", "utf8").catch(() => ""),
+    readFile("/proc/loadavg", "utf8").catch(() => ""),
   ]);
   const info = parseMeminfo(meminfoText);
   const get = (key: string): number => info.get(key) ?? 0;
@@ -206,11 +339,13 @@ async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
   // zram/zswap when present; otherwise the compressor simply isn't in play.
   const compressedBytes = get("zswap");
 
+  const cpuCounters = parseProcStatCpu(statText);
   const cursor: RateCursor = {
     atMs: Date.now(),
     swapInPages: vmstat.get("pswpin") ?? 0,
     swapOutPages: vmstat.get("pswpout") ?? 0,
     pageSize: 4096,
+    cpuCounters,
   };
   const elapsedMs = previous === null ? 0 : cursor.atMs - previous.atMs;
 
@@ -235,6 +370,12 @@ async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
         previous === null ? 0 : rate(cursor.swapOutPages, previous.swapOutPages, elapsedMs, 4096),
       compressionRatio: 1,
       kernelPressure: null,
+      cpu: {
+        ...cpuPercentsFromCounters(cpuCounters, previous?.cpuCounters, elapsedMs),
+        ...parseLoadavgText(loadavgText),
+        cores: cpus().length,
+        counters: cpuCounters,
+      },
     },
   };
 }

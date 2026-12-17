@@ -23,6 +23,8 @@ import {
   PRESSURE_LEVELS,
   PROCESS_KINDS,
   type Consumer,
+  type CpuCounters,
+  type CpuSample,
   type MemorySample,
   type PressureLevel,
   type ProcessRow,
@@ -73,6 +75,9 @@ export interface GoSampleOutput {
   cadenceMs: number;
   sampleSeconds: number;
   needsProcessTable: boolean;
+  /** Additive CPU field; absent when an older binary answers. */
+  cpu?: CpuSample;
+  loadavg?: { load1: number; load5: number; load15: number } | null;
 }
 
 export interface GoProcessRow {
@@ -296,6 +301,26 @@ export interface GoSampleOptions {
   thresholds: Thresholds;
   /** Previous swap counters, so the Go rate matches the TS cursor rule. */
   previous: { swapInPages: number; swapOutPages: number; elapsedMs: number } | null;
+  /**
+   * Previous /proc/stat counters for the CPU delta (cpu.go). The shim
+   * owns this per machine, exactly like the swap cursor: it stores the
+   * counters a reply emitted and passes them back with an elapsed window.
+   */
+  previousCpu: { counters: CpuCounters; elapsedMs: number } | null;
+}
+
+/** The `--prev-cpu` wire form: eight counters in /proc/stat order. */
+export function formatCpuCounters(counters: CpuCounters): string {
+  return [
+    counters.user,
+    counters.nice,
+    counters.system,
+    counters.idle,
+    counters.iowait,
+    counters.irq,
+    counters.softirq,
+    counters.steal,
+  ].join(" ");
 }
 
 export async function sampleGoCore(options: GoSampleOptions): Promise<GoSampleOutput> {
@@ -323,6 +348,14 @@ export async function sampleGoCore(options: GoSampleOptions): Promise<GoSampleOu
       String(options.previous.swapOutPages),
       "--prev-elapsed-ms",
       String(options.previous.elapsedMs),
+    );
+  }
+  if (options.previousCpu !== null) {
+    args.push(
+      "--prev-cpu",
+      formatCpuCounters(options.previousCpu.counters),
+      "--prev-cpu-elapsed-ms",
+      String(options.previousCpu.elapsedMs),
     );
   }
   const out = await runGoCore<GoSampleOutput>(args, SAMPLE_TIMEOUT_MS);
@@ -428,6 +461,7 @@ export function goSampleToMemorySample(out: GoSampleOutput): MemorySample {
     swapOutRate: out.swapOutRate,
     compressionRatio: out.compressionRatio,
     kernelPressure: out.kernelPressure ?? null,
+    ...(out.cpu !== undefined && out.cpu !== null ? { cpu: out.cpu } : {}),
   };
 }
 
