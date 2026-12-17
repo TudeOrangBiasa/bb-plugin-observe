@@ -28,6 +28,8 @@ type TempSample struct {
 	Source               *string  `json:"source"`
 	ThermalPressure      *string  `json:"thermalPressure,omitempty"`
 	CpuSpeedLimitPercent *float64 `json:"cpuSpeedLimitPercent,omitempty"`
+	GpuBusyPercent       *float64 `json:"gpuBusyPercent,omitempty"`
+	VcnBusyPercent       *float64 `json:"vcnBusyPercent,omitempty"`
 }
 
 func noTemp() TempSample {
@@ -137,6 +139,58 @@ func readHwmonTemp(root string) TempSample {
 		devices = append(devices, dev)
 	}
 	return selectHwmonTemp(devices)
+}
+
+// defaultDrmRoot is the sysfs DRM root read for iGPU busy percents on Linux.
+var defaultDrmRoot = "/sys/class/drm"
+
+var drmCardRe = regexp.MustCompile(`^card\d+$`)
+
+// readDrmBusyPercent reads one busy file (gpu_busy_percent or
+// vcn_busy_percent) from the first sorted card device under drmRoot
+// where the file exists and parses as a number in 0..100. Any failure
+// (missing root, missing file, garbage, out of range) yields nil and
+// never an error: busy is best-effort telemetry layered on the sample.
+func readDrmBusyPercent(drmRoot string, file string) *float64 {
+	entries, err := os.ReadDir(drmRoot)
+	if err != nil {
+		return nil
+	}
+	names := []string{}
+	for _, e := range entries {
+		if drmCardRe.MatchString(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(drmRoot, name, "device", file))
+		if err != nil {
+			continue
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+		if err != nil || v < 0 || v > 100 {
+			continue
+		}
+		out := v
+		return &out
+	}
+	return nil
+}
+
+// readDrmBusy reads gpu and vcn busy percents independently (each file
+// may come from a different card on multi-GPU hosts; both are nil when
+// sysfs has neither, which is the common case off AMD).
+func readDrmBusy(drmRoot string) (gpuBusy *float64, vcnBusy *float64) {
+	return readDrmBusyPercent(drmRoot, "gpu_busy_percent"), readDrmBusyPercent(drmRoot, "vcn_busy_percent")
+}
+
+// withDrmBusy layers DRM busy percents onto a hwmon temp sample. Busy
+// fills even when no hwmon sensor exists; darwin paths never call this,
+// so their busy fields stay absent (omitempty).
+func withDrmBusy(t TempSample, drmRoot string) TempSample {
+	t.GpuBusyPercent, t.VcnBusyPercent = readDrmBusy(drmRoot)
+	return t
 }
 
 var (

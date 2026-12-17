@@ -101,6 +101,7 @@ func runSample(args []string) error {
 	// `sysctl -n vm.loadavg` / `sysctl -n hw.logicalcpu` output.
 	pmsetFile := fs.String("pmset-file", "", "darwin `pmset -g therm` text file (temp/thermal)")
 	hwmonRoot := fs.String("hwmon-root", "/sys/class/hwmon", "hwmon root for linux temperature sensors")
+	drmRoot := fs.String("drm-root", defaultDrmRoot, "drm root for linux gpu/vcn busy percents")
 	topFile := fs.String("top-file", "", "darwin `top -l 2 -s 1 -n 0` text file (cpu percents)")
 	darwinLoadavgFile := fs.String("darwin-loadavg-file", "", "darwin vm.loadavg text file: \"{ 1.23 4.56 7.89 }\"")
 	darwinCoresFile := fs.String("darwin-cores-file", "", "darwin hw.logicalcpu text file")
@@ -223,7 +224,9 @@ func runSample(args []string) error {
 			}
 		}
 		sample.Cpu = buildLinuxCpu(curCpu, prevCpuCounters, cpuElapsedMs, nil, runtime.NumCPU())
-		t := readHwmonTemp(*hwmonRoot)
+		// Busy percents fill on Linux even when no hwmon sensor exists;
+		// darwin paths never set them (absent in JSON via omitempty).
+		t := withDrmBusy(readHwmonTemp(*hwmonRoot), *drmRoot)
 		sample.Temp = &t
 	}
 	pressure := evaluatePressure(sample, thresholds)

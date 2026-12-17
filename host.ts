@@ -252,12 +252,20 @@ function mapGoTemp(raw: unknown): HostSampleOutput["temp"] {
   const temp = raw as Record<string, unknown>;
   const nullableNum = (value: unknown): number | null =>
     typeof value === "number" && Number.isFinite(value) ? value : null;
+  // Busy percents cross a trust boundary here (subprocess stdout), so
+  // anything outside 0..100 is dropped to null rather than trusted.
+  const busyNum = (value: unknown): number | null => {
+    const n = nullableNum(value);
+    return n !== null && n >= 0 && n <= 100 ? n : null;
+  };
   return {
     cpuCelsius: nullableNum(temp.cpuCelsius),
     gpuCelsius: nullableNum(temp.gpuCelsius),
     source: typeof temp.source === "string" ? temp.source : null,
     thermalPressure: typeof temp.thermalPressure === "string" ? temp.thermalPressure : null,
     cpuSpeedLimitPercent: nullableNum(temp.cpuSpeedLimitPercent),
+    gpuBusyPercent: busyNum(temp.gpuBusyPercent),
+    vcnBusyPercent: busyNum(temp.vcnBusyPercent),
   };
 }
 
