@@ -565,15 +565,23 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
         <div className="px-4 pt-3 md:px-5">{inner}</div>
       );
     }
-    case "row":
+    case "row": {
+      // Card rows (paired sparkline cards): width-driven basis instead of a
+      // viewport breakpoint. A 260px basis wraps to one card per row on
+      // phone widths and two per row on desktop panels; items-start stops
+      // shorter cards stretching to their sibling's height with dead space.
+      const allCards = node.children.length > 0 && node.children.every((child) => child.kind === "card");
       return (
-        <div className="flex flex-wrap items-center gap-2" role={node.children.some((c) => c.kind === "button") ? "group" : undefined}>
+        <div
+          className={cn("flex flex-wrap gap-2", allCards ? "items-start" : "items-center")}
+          role={node.children.some((c) => c.kind === "button") ? "group" : undefined}
+        >
           {node.children.map((child, index) => (
             <div
               key={index}
               className={
                 child.kind === "card"
-                  ? "min-w-0 basis-full sm:flex-1 sm:basis-40"
+                  ? "min-w-0 flex-1 basis-[260px]"
                   : GROW_KINDS.has(child.kind)
                     ? "min-w-0 flex-1 basis-32 sm:basis-40"
                     : "shrink-0"
@@ -584,6 +592,7 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
           ))}
         </div>
       );
+    }
     case "stack":
       return (
         <div className={parentKind === undefined ? "flex flex-col" : "flex flex-col gap-1.5"}>
