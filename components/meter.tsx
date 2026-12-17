@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -165,6 +166,11 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
       : temp?.gpuBusyPercent !== null && temp?.gpuBusyPercent !== undefined
         ? `GPU busy ${temp.gpuBusyPercent}%`
         : undefined;
+  // Mobile collapse: on small screens the pinned hero otherwise eats over
+  // half the viewport and the scrollable content below the tabs is a sliver.
+  // Details start closed below sm and always visible from sm up (CSS);
+  // the compact strip under the header keeps headroom visible while closed.
+  const [detailsOpen, setDetailsOpen] = useState(false);
 
   return (
     <div className="shrink-0 px-4 pt-3 md:px-5">
@@ -185,7 +191,12 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
           </div>
         </div>
 
-        <div className="grid w-full grid-cols-2 gap-x-6 gap-y-3 sm:w-auto sm:flex-none sm:grid-cols-3 lg:grid-cols-6">
+        <div
+          className={cn(
+            "mt-3 grid w-full grid-cols-2 gap-x-6 gap-y-3 sm:mt-0 sm:w-auto sm:flex-none sm:grid-cols-3 lg:grid-cols-6",
+            !detailsOpen && "hidden sm:grid",
+          )}
+        >
           <StatTile
             label="Headroom"
             value={formatBytes(sample.headroomBytes)}
@@ -227,6 +238,27 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
         </div>
       </div>
 
+      <div className="mt-3 flex items-center justify-between gap-3 sm:hidden">
+        <div className="min-w-0 truncate text-xs text-muted-foreground">
+          <span className={cn("font-semibold tabular-nums", toneText[tone])}>{formatBytes(sample.headroomBytes)}</span>{" "}
+          headroom
+          {sample.swapInRate > 0 ? (
+            <span className="font-medium text-red-500"> · paging in {formatRate(sample.swapInRate)}</span>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          onClick={() => setDetailsOpen((open) => !open)}
+          aria-expanded={detailsOpen}
+          aria-controls="ballast-hero-details"
+          className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          <Icon name={detailsOpen ? "Minus" : "Plus"} className="size-3.5" />
+          {detailsOpen ? "Hide details" : "Details"}
+        </button>
+      </div>
+
+      <div id="ballast-hero-details" className={detailsOpen ? undefined : "hidden sm:block"}>
       <CompositionBar pressure={pressure} />
 
       {pressure.signals.length > 0 ? (
@@ -244,6 +276,7 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
       ) : (
         <p className="mt-2 text-xs text-muted-foreground">{pressure.reason}</p>
       )}
+      </div>
       </Card>
     </div>
   );
