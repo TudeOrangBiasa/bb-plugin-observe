@@ -43,6 +43,7 @@ import {
   classifyGoCore,
   goProcessesToRows,
   goSampleToMemorySample,
+  groupGoCore,
   sampleGoCore,
 } from "./lib/gocore";
 import { DEFAULT_THRESHOLDS, evaluatePressure, usedFraction } from "./lib/pressure";
@@ -553,7 +554,11 @@ export default async function plugin(bb: BbPluginApi) {
     return readProcesses();
   }
 
-  async function snapshot(config: Config, maxAgeMs = SNAPSHOT_TTL_MS): Promise<Snapshot> {
+  async function snapshot(
+    config: Config,
+    maxAgeMs = SNAPSHOT_TTL_MS,
+    sharedPressure?: Pressure,
+  ): Promise<Snapshot> {
     if (snapshotCache !== null && Date.now() - snapshotCache.at < maxAgeMs) {
       return snapshotCache.value;
     }
@@ -561,17 +566,41 @@ export default async function plugin(bb: BbPluginApi) {
 
     snapshotInFlight = (async () => {
       const [pressure, rawRows, { titles, pathsByThread }] = await Promise.all([
-        readPressure(config),
+        // The guard passes its tier-1 pressure so a non-ok tick does not
+        // sample twice (see the tick call site); every other caller samples
+        // here as before. SNAPSHOT_TTL_MS already serves a cached snapshot
+        // (with its pressure) for 4 s on the default path.
+        sharedPressure ?? readPressure(config),
         readProcessRows(config),
         readThreadTitles(),
       ]);
       const rows = attributeByPath(rawRows, pathsByThread);
-      const consumers = groupConsumers(rows, titles);
+      // Grouping runs in the Go core when configured, exactly like the
+      // classify read above: same rows in, same Consumer shape out, and
+      // any Go failure warns once and falls back to the TypeScript
+      // grouping in lib/procs.ts. totalsByKind stays TypeScript over
+      // whichever consumers were chosen (cheap sum, overview path only).
+      let consumers: Consumer[];
+      let threads: Consumer[];
+      if (config.goCore) {
+        try {
+          const grouped = await groupGoCore(rows, titles);
+          consumers = grouped.consumers;
+          threads = grouped.threads;
+        } catch (cause) {
+          warnGoCoreOnce(cause);
+          consumers = groupConsumers(rows, titles);
+          threads = groupByThread(consumers, titles);
+        }
+      } else {
+        consumers = groupConsumers(rows, titles);
+        threads = groupByThread(consumers, titles);
+      }
       const value: Snapshot = {
         pressure,
         rows,
         consumers,
-        threads: groupByThread(consumers, titles),
+        threads,
         selfPids: selfPids(rows),
         titles,
       };
@@ -1026,8 +1055,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
 
           // Tier two: who is holding it. Only reached at `watch` or above, and
-          // only when a rung might actually act.
-          const snap = await snapshot(config, 0);
+          // only when a rung might actually act. Hand over the tier-1
+          // pressure from this same tick (same config object, milliseconds
+          // ago) instead of sampling again inside snapshot(): a second
+          // readPressure would spawn a duplicate Go sample and, per the
+          // readPressure comment, move the swap-rate cursor over a
+          // near-zero window.
+          const snap = await snapshot(config, 0, pressure);
           if (signal.aborted) break;
 
           const now = Date.now();

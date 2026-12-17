@@ -24,6 +24,8 @@ func main() {
 		err = runSample(os.Args[2:])
 	case "classify":
 		err = runClassify(os.Args[2:])
+	case "group":
+		err = runGroup(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -35,9 +37,10 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ballast-core <sample|classify> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: ballast-core <sample|classify|group> [flags]")
 	fmt.Fprintln(os.Stderr, "  sample   read /proc/meminfo totals, print pressure tier JSON")
 	fmt.Fprintln(os.Stderr, "  classify read ps stdin (--stdin/--file) or live /proc, print processes by RSS")
+	fmt.Fprintln(os.Stderr, "  group    read {rows,titles,minBytes} JSON on stdin, print consumers/threads/byKind")
 }
 
 type stringList []string

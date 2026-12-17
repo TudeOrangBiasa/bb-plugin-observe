@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -203,6 +204,40 @@ func TestFormatMirrorsFormatTS(t *testing.T) {
 	}
 	if got := formatRate(0); got != "0" {
 		t.Fatalf("rate0 -> %q", got)
+	}
+}
+
+// JS Number.prototype.toFixed (lib/format.ts) rounds exact ties up on the
+// magnitude; Go %f rounds half to even. These are the parity-reviewer's
+// proven tie values (all integer KiB totals).
+func TestFormatBytesTieRoundingMirrorsToFixed(t *testing.T) {
+	cases := []struct {
+		bytes float64
+		want  string
+	}{
+		{105381888, "101 MB"}, // 100.5 MB
+		{52690944, "50.3 MB"}, // 50.25 MB
+		{36962304, "35.3 MB"}, // 35.25 MB
+		{106430464, "102 MB"}, // 101.5 MB (control, both rules agree)
+		{-105381888, "-101 MB"},
+	}
+	for _, c := range cases {
+		if got := formatBytes(c.bytes); got != c.want {
+			t.Errorf("formatBytes(%v) = %q want %q (TS toFixed)", c.bytes, got, c.want)
+		}
+	}
+	if got := formatFixed(2.5, 0); got != "3" {
+		t.Errorf("formatFixed(2.5,0) = %q want 3", got)
+	}
+	if got := formatFixed(-2.5, 0); got != "-3" {
+		t.Errorf("formatFixed(-2.5,0) = %q want -3", got)
+	}
+	if got := formatFixed(50.25, 1); got != "50.3" {
+		t.Errorf("formatFixed(50.25,1) = %q want 50.3", got)
+	}
+	// Non-finite placeholder behavior preserved from slice 1.
+	if got := formatBytes(math.NaN()); got != "-" {
+		t.Errorf("formatBytes(NaN) = %q want -", got)
 	}
 }
 
