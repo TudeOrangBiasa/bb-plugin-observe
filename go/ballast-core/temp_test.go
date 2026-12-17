@@ -99,6 +99,29 @@ func TestParsePmsetTherm(t *testing.T) {
 		t.Fatalf("cpuSpeedLimitPercent = %v, want 100", got.CpuSpeedLimitPercent)
 	}
 
+	// Healthy Mac that never recorded a warning: pmset prints only the
+	// three Note lines. Thermal is nominal, speed stays unknown (null).
+	healthy := parsePmsetTherm("Note: No thermal warning level has been recorded\n" +
+		"Note: No performance warning level has been recorded\n" +
+		"Note: No CPU power status has been recorded\n")
+	if healthy.ThermalPressure == nil || *healthy.ThermalPressure != "nominal" {
+		t.Fatalf("healthy thermalPressure = %v, want nominal", healthy.ThermalPressure)
+	}
+	if healthy.CpuSpeedLimitPercent != nil {
+		t.Fatalf("healthy cpuSpeedLimitPercent = %v, want null (unknown, not invented)", *healthy.CpuSpeedLimitPercent)
+	}
+	if healthy.Source == nil || *healthy.Source != "pmset" {
+		t.Fatalf("healthy source = %v, want pmset", healthy.Source)
+	}
+
+	warning := parsePmsetTherm("Thermal Pressure: fair\nCPU_Speed_Limit: 85\n")
+	if warning.ThermalPressure == nil || *warning.ThermalPressure != "fair" {
+		t.Fatalf("warning thermalPressure = %v, want fair", warning.ThermalPressure)
+	}
+	if warning.CpuSpeedLimitPercent == nil || *warning.CpuSpeedLimitPercent != 85 {
+		t.Fatalf("warning cpuSpeedLimitPercent = %v, want 85", warning.CpuSpeedLimitPercent)
+	}
+
 	garbage := parsePmsetTherm("something else entirely")
 	if garbage.ThermalPressure != nil || garbage.CpuSpeedLimitPercent != nil {
 		t.Fatalf("garbage pmset = %+v, want null pressure/speed", garbage)

@@ -430,6 +430,13 @@ export const machineInputSchema = z
   .object({ machine: z.string().optional() })
   .strict();
 
+/**
+ * Older app generations call pressure/overview/history with a null input
+ * instead of {}. Null is accepted here and is equivalent to {} (handlers
+ * read `input?.machine`); non-object non-null inputs still fail.
+ */
+export const machineInputOrNullSchema = machineInputSchema.nullish();
+
 export const rpcShape = {
   config: { input: z.null(), output: configSchema },
   configSet: { input: configPatchSchema, output: configSchema },
@@ -438,10 +445,10 @@ export const rpcShape = {
     input: z.null(),
     output: z.object({ machines: z.array(machineRefSchema) }),
   },
-  overview: { input: machineInputSchema.optional(), output: overviewSchema },
-  pressure: { input: machineInputSchema.optional(), output: pressureSchema },
+  overview: { input: machineInputOrNullSchema, output: overviewSchema },
+  pressure: { input: machineInputOrNullSchema, output: pressureSchema },
   history: {
-    input: machineInputSchema.optional(),
+    input: machineInputOrNullSchema,
     output: z.object({
       points: z.array(dashboardPointSchema),
       machine: z.string(),

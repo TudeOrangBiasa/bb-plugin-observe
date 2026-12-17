@@ -307,7 +307,12 @@ export async function readHwmonTemp(root = "/sys/class/hwmon"): Promise<TempSamp
 
 /** `pmset -g therm` output -> temp with pressure/speed, never an error. */
 export function parsePmsetTherm(text: string): TempSample {
-  const pressure = /Thermal Pressure:\s*(\S+)/.exec(text)?.[1] ?? null;
+  // Healthy Macs that never recorded a warning print Note lines instead
+  // of the Thermal Pressure line. No thermal warning recorded means
+  // nominal; no performance warning recorded leaves speed unknown (null).
+  const pressure =
+    /Thermal Pressure:\s*(\S+)/.exec(text)?.[1] ??
+    (/No thermal warning level has been recorded/.test(text) ? "nominal" : null);
   const speedText = /CPU_Speed_Limit:\s*([\d.]+)/.exec(text)?.[1];
   const speed = speedText === undefined ? NaN : Number(speedText);
   return {
