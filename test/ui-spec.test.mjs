@@ -242,11 +242,11 @@ test("builder overview: metric nodes carry the pressure values in panel formatti
 test("builder overview: chart series aligns with labels and carries the level tone", () => {
   const spec = buildOverviewSpec(overviewInput());
   const charts = collect(spec, "chart");
-  assert.equal(charts.length, 1);
-  assert.equal(charts[0].chartKind, "area");
-  assert.equal(charts[0].tone, "warn");
-  assert.deepEqual(charts[0].series[0].values, [300, 400, 500]);
-  assert.equal(charts[0].labels.length, charts[0].series[0].values.length);
+  const area = charts.find((chart) => chart.chartKind === "area");
+  assert.ok(area !== undefined, `expected an area chart among ${charts.map((c) => c.chartKind)}`);
+  assert.equal(area.tone, "warn");
+  assert.deepEqual(area.series[0].values, [300, 400, 500]);
+  assert.equal(area.labels.length, area.series[0].values.length);
 });
 
 test("builder overview: exactly one active range button across the four ranges", () => {
@@ -312,9 +312,9 @@ test("builder overview: byKind and consumers rows preserve bytes, percents and b
   assert.ok(consumers.rows[0].sub.includes("3 procs"), consumers.rows[0].sub);
 });
 
-test("builder overview: fewer than two history points yields no chart", () => {
+test("builder overview: fewer than two history points yields no area chart", () => {
   const spec = buildOverviewSpec(overviewInput({ historyPoints: [] }));
-  assert.equal(collect(spec, "chart").length, 0);
+  assert.equal(collect(spec, "chart").filter((chart) => chart.chartKind === "area").length, 0);
   const texts = collect(spec, "text").map((node) => node.body);
   assert.ok(texts.includes("Collecting history…"));
 });
@@ -433,4 +433,23 @@ test("every builder output parses, fits depth, and only emits whitelisted button
       assert.notEqual(button.label, "Delete");
     }
   }
+});
+
+test("builder overview: donut, bar chart and High now card render, axis labels are short times", () => {
+  const spec = buildOverviewSpec(
+    overviewInput({
+      consumers: [
+        consumerFixture({ instantCpuPercent: 30, bytes: 900 }),
+        consumerFixture({ id: "c2", label: "hot worker", instantCpuPercent: 80, bytes: 100 }),
+      ],
+    }),
+  );
+  const chartKinds = collect(spec, "chart").map((chart) => chart.chartKind);
+  assert.ok(chartKinds.includes("donut"), `expected donut chart in ${chartKinds}`);
+  assert.ok(chartKinds.includes("bar"), `expected bar chart in ${chartKinds}`);
+  const area = collect(spec, "chart").find((chart) => chart.chartKind === "area");
+  assert.ok(area.labels.every((label) => /^\d{2}:\d{2}$/.test(label)), `labels: ${area.labels}`);
+  const rowsTitles = collect(spec, "rows").map((row) => row.title);
+  assert.ok(rowsTitles.includes("High now"), `rows: ${rowsTitles}`);
+  assert.ok(rowsTitles.includes("Needs attention"), `rows: ${rowsTitles}`);
 });
