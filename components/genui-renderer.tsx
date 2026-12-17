@@ -302,21 +302,30 @@ function ChartView({ node }: { node: ChartNode }) {
     const all = node.series.flatMap((entry) => entry.values).filter((value): value is number => value !== null);
     const max = Math.max(...all, 1);
     return (
-      <div className="flex h-24 items-end gap-[3px]" role="img" aria-label={ariaLabel}>
-        {(node.labels).map((label, index) => (
-          <div key={`${label}-${index}`} className="flex h-full min-w-0 flex-1 items-end gap-[1px]" title={label}>
-            {node.series.map((entry, seriesIndex) => {
-              const value = entry.values[index];
-              return (
-                <div
-                  key={entry.name}
-                  className={cn("min-w-0 flex-1 rounded-t-[2px]", toneFill[node.tone ?? SERIES_TONES[seriesIndex % SERIES_TONES.length]])}
-                  style={{ height: value === null ? "0%" : `${Math.max(2, (value / max) * 100)}%` }}
-                />
-              );
-            })}
-          </div>
-        ))}
+      <div>
+        <div className="flex h-24 items-end gap-[3px]" role="img" aria-label={ariaLabel}>
+          {(node.labels).map((label, index) => (
+            <div key={`${label}-${index}`} className="flex h-full min-w-0 flex-1 items-end gap-[1px]" title={label}>
+              {node.series.map((entry, seriesIndex) => {
+                const value = entry.values[index];
+                return (
+                  <div
+                    key={entry.name}
+                    className={cn("min-w-0 flex-1 rounded-t-[2px]", toneFill[node.tone ?? SERIES_TONES[seriesIndex % SERIES_TONES.length]])}
+                    style={{ height: value === null ? "0%" : `${Math.max(2, (value / max) * 100)}%` }}
+                  />
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        <div className="mt-1 flex gap-[3px]" aria-hidden>
+          {node.labels.map((label, index) => (
+            <span key={`barlabel-${index}`} className="min-w-0 flex-1 truncate text-center text-[10px] leading-tight text-muted-foreground" title={label}>
+              {label}
+            </span>
+          ))}
+        </div>
       </div>
     );
   }
