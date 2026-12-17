@@ -1,0 +1,562 @@
+/**
+ * Pure builders turning Ballast view-model data into `UiNode` specs.
+ *
+ * No React, no RPC, no sampling: callers (server.ts `uiSpec`, tests) pass the
+ * exact objects the handwritten panel rendered and get back a spec carrying
+ * the same displayed values, formatted with the same helpers from
+ * lib/format.ts and the same tones from lib/ui.ts. The one deliberate
+ * consolidation vs the old panel: a single history range state now drives
+ * both the headroom chart and the dashboard sparklines (the server resolves
+ * whichever series source the range implies, exactly as the two old
+ * components did independently).
+ */
+import type {
+  Consumer,
+  DashboardPoint,
+  GuardEvent,
+  HistoryPoint,
+  MetricPoint,
+  MonitorState,
+  MonitorWithUptime,
+  Pressure,
+  ProcessKind,
+} from "./contract";
+import { formatAgo, formatBytes, formatDuration, formatPercent } from "./format";
+import { dashboardPointFromMetricPoint } from "./dashboard-history";
+import { barPercent, kindLabel, levelTone, type Tone } from "./ui";
+import type { UiNode } from "./ui-spec";
+
+export const HISTORY_RANGE_OPTIONS: Array<{ label: string; ms: number }> = [
+  { label: "1h", ms: 3_600_000 },
+  { label: "6h", ms: 21_600_000 },
+  { label: "24h", ms: 86_400_000 },
+  { label: "7d", ms: 604_800_000 },
+];
+export const HISTORY_DEFAULT_RANGE_MS = 21_600_000;
+
+export const ATTRIBUTION_TEXT =
+  "Per-process figures are resident set size. Shared pages count once per process that maps them, " +
+  "so this table sums to more than the machine holds, rank with it, reconcile with the totals above.";
+
+/* ------------------------------------------------------------------ */
+/* shared helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+function rangeButtons(rangeMs: number): UiNode {
+  return {
+    kind: "row",
+    children: HISTORY_RANGE_OPTIONS.map((range) => ({
+      kind: "button",
+      label: range.label,
+      action: { type: "range", rangeMs: range.ms },
+      variant: rangeMs === range.ms ? "secondary" : "ghost",
+    })),
+  };
+}
+
+function formatResolution(resolutionMs: number, source: "raw" | "rollup" | "merged"): string {
+  if (source === "merged") return `${Math.max(1, Math.round(resolutionMs / 60_000))}m rollups + raw tail`;
+  if (source === "rollup") return `${Math.max(1, Math.round(resolutionMs / 60_000))}m rollups`;
+  return resolutionMs < 60_000
+    ? `${Math.max(1, Math.round(resolutionMs / 1000))}s buckets`
+    : `${Math.round(resolutionMs / 60_000)}m buckets`;
+}
+
+function latestValue<T>(points: readonly T[], valueOf: (point: T) => number | null): number | null {
+  for (let index = points.length - 1; index >= 0; index -= 1) {
+    const value = valueOf(points[index]);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+function paddedRange(values: readonly number[]): { min?: number; max?: number } {
+  if (values.length === 0) return {};
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  const pad = Math.max(2, (hi - lo) * 0.15);
+  return { min: lo - pad, max: hi + pad };
+}
+
+function consumerRow(consumer: Consumer, max: number, showComposition: boolean | undefined): UiNode {
+  // Same caption rule as the old ConsumerRow in components/consumers.tsx.
+  const caption =
+    showComposition === true
+      ? consumer.detail
+      : consumer.threadTitle !== null && consumer.threadTitle !== consumer.label
+        ? consumer.threadTitle
+        : null;
+  const sub = [
+    caption !== null && caption !== "" ? caption : null,
+    consumer.processCount > 1 ? `${consumer.processCount} procs` : null,
+    formatDuration(consumer.ageSeconds * 1000),
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
+  return {
+    kind: "rows",
+    rows: [
+      {
+        label: consumer.label,
+        valueText: formatBytes(consumer.bytes),
+        barPercent: barPercent(consumer.bytes, max),
+        tone: "info",
+        sub,
+      },
+    ],
+  };
+}
+
+function consumersRowsNode(
+  title: string,
+  hint: string,
+  consumers: readonly Consumer[],
+  emptyMessage: string,
+  showComposition?: boolean,
+): UiNode {
+  if (consumers.length === 0) {
+    return { kind: "card", title, children: [{ kind: "text", body: emptyMessage, tone: "neutral", size: "sm" }] };
+  }
+  const max = Math.max(...consumers.map((row) => row.bytes), 1);
+  const flat = consumers.map((consumer) => consumerRow(consumer, max, showComposition));
+  const rows = flat.flatMap((node) => (node.kind === "rows" ? node.rows : []));
+  return { kind: "rows", title, hint, rows };
+}
+
+/* ------------------------------------------------------------------ */
+/* overview                                                            */
+/* ------------------------------------------------------------------ */
+
+export interface OverviewSpecInput {
+  pressure: Pressure;
+  /** Overview history series (the default 6h view), as `store.history()` returns it. */
+  historyPoints?: readonly HistoryPoint[];
+  /** Persisted metric series for non-default ranges; ignored at the 6h default. */
+  metricPoints?: readonly MetricPoint[] | null;
+  /** Resolution metadata for the metric series, shown for non-default ranges. */
+  historyMeta?: { resolutionMs: number; source: "raw" | "rollup" | "merged" } | null;
+  /** Dashboard sparkline points for the active range (ring buffer at 6h, mapped metrics otherwise). */
+  dashboardPoints?: readonly DashboardPoint[];
+  byKind: ReadonlyArray<{ kind: ProcessKind; bytes: number; count: number }>;
+  consumers: readonly Consumer[];
+  rangeMs?: number;
+  /** Owned by the handwritten machine bar in app.tsx; accepted for parity, not rendered here. */
+  machineName?: string;
+  samplingSource?: string;
+}
+
+export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
+  const { pressure } = input;
+  const rangeMs = input.rangeMs ?? HISTORY_DEFAULT_RANGE_MS;
+  const tone = levelTone(pressure.level);
+  const { sample } = pressure;
+  const usedFraction = sample.totalBytes > 0 ? sample.usedBytes / sample.totalBytes : 0;
+
+  /* Headroom chart card: the default 6h range is exactly the overview
+   * history (same series the old HistoryChart drew); any other range uses
+   * the persisted metric series filtered to headroom points, as before. */
+  const chartPoints: Array<{ atMs: number; headroomBytes: number }> =
+    rangeMs === HISTORY_DEFAULT_RANGE_MS
+      ? (input.historyPoints ?? []).map((point) => ({ atMs: point.atMs, headroomBytes: point.headroomBytes }))
+      : (input.metricPoints ?? [])
+          .filter((point) => point.headroomBytes !== null)
+          .map((point) => ({ atMs: point.atMs, headroomBytes: point.headroomBytes ?? 0 }));
+
+  const historyChildren: UiNode[] = [
+    {
+      kind: "row",
+      children: [
+        { kind: "metric", label: "Used", value: formatPercent(usedFraction, 1), tone },
+        { kind: "metric", label: "Headroom", value: formatBytes(sample.headroomBytes), tone },
+        {
+          kind: "metric",
+          label: "Compressed",
+          value: formatBytes(sample.compressedBytes),
+          ...(sample.compressionRatio > 1
+            ? { note: `${sample.compressionRatio.toFixed(1)}x squeeze` }
+            : {}),
+        },
+      ],
+    },
+  ];
+  const headerTexts: string[] = [];
+  if (rangeMs !== HISTORY_DEFAULT_RANGE_MS && input.historyMeta != null) {
+    headerTexts.push(formatResolution(input.historyMeta.resolutionMs, input.historyMeta.source));
+  }
+  if (chartPoints.length >= 2) {
+    const max = Math.max(...chartPoints.map((point) => point.headroomBytes), 1);
+    const span = Math.max(1, chartPoints[chartPoints.length - 1].atMs - chartPoints[0].atMs);
+    headerTexts.push(`peak ${formatBytes(max)} · ${Math.round(span / 60_000)} minutes`);
+  }
+  historyChildren.push({
+    kind: "row",
+    children: [
+      headerTexts.length > 0
+        ? { kind: "text", body: headerTexts.join(" · "), tone: "neutral", size: "sm" }
+        : { kind: "text", body: "Collecting history", tone: "neutral", size: "sm" },
+      rangeButtons(rangeMs),
+    ],
+  });
+  if (chartPoints.length < 2) {
+    historyChildren.push({ kind: "text", body: "Collecting history…", tone: "neutral", size: "sm" });
+  } else {
+    historyChildren.push({
+      kind: "chart",
+      chartKind: "area",
+      labels: chartPoints.map((point) => new Date(point.atMs).toISOString()),
+      series: [{ name: "Headroom", values: chartPoints.map((point) => point.headroomBytes) }],
+      unit: "bytes",
+      source: rangeMs === HISTORY_DEFAULT_RANGE_MS ? "overview history" : "metrics history",
+      tone,
+    });
+  }
+  const historyCard: UiNode = { kind: "card", title: "Headroom over time", children: historyChildren };
+
+  /* Dashboard sparklines: identical latest/range/tone math to the old
+   * Dashboard component in components/dashboard.tsx. */
+  const points: readonly DashboardPoint[] =
+    input.dashboardPoints ??
+    (rangeMs !== HISTORY_DEFAULT_RANGE_MS && input.metricPoints != null
+      ? input.metricPoints.map(dashboardPointFromMetricPoint)
+      : []);
+  const cpuLatest = latestValue(points, (point) => point.cpuUsedPercent);
+  const memLatest = latestValue(points, (point) => point.memUsedPercent);
+  const tempLatest = latestValue(points, (point) => point.tempCelsius);
+  const tempRange = paddedRange(
+    points.map((point) => point.tempCelsius).filter((value): value is number => value !== null),
+  );
+  const gpuTempLatest = latestValue(points, (point) => point.gpuTempCelsius ?? null);
+  const gpuTempRange = paddedRange(
+    points.map((point) => point.gpuTempCelsius ?? null).filter((value): value is number => value !== null),
+  );
+  const hasVcn = points.some((point) => point.vcnBusyPercent !== null && point.vcnBusyPercent !== undefined);
+  const hasGpuBusy = points.some(
+    (point) => point.gpuBusyPercent !== null && point.gpuBusyPercent !== undefined,
+  );
+  const hasGpuRow = Object.keys(gpuTempRange).length > 0 || hasVcn || hasGpuBusy;
+  const busyLatest = latestValue(points, (point) =>
+    hasVcn ? (point.vcnBusyPercent ?? null) : (point.gpuBusyPercent ?? null),
+  );
+  const lastPoint = points[points.length - 1];
+  const thermal = sample.temp;
+  const thermalText =
+    tempLatest !== null
+      ? `${tempLatest.toFixed(1)}°C`
+      : thermal?.thermalPressure !== null && thermal?.thermalPressure !== undefined
+        ? thermal.thermalPressure
+        : (lastPoint?.thermalPressure ?? null);
+  const thermalNote =
+    tempLatest === null &&
+    (thermal?.thermalPressure !== null && thermal?.thermalPressure !== undefined) &&
+    thermal?.cpuSpeedLimitPercent !== null &&
+    thermal?.cpuSpeedLimitPercent !== undefined
+      ? `speed ${thermal.cpuSpeedLimitPercent}%`
+      : undefined;
+  const tempTone: Tone =
+    tempLatest !== null && tempLatest >= 80 ? "critical" : tempLatest !== null && tempLatest >= 65 ? "warn" : "info";
+  const gpuTempTone: Tone =
+    gpuTempLatest !== null && gpuTempLatest >= 80
+      ? "critical"
+      : gpuTempLatest !== null && gpuTempLatest >= 65
+        ? "warn"
+        : "info";
+
+  const sparklineStack = (node: UiNode, note?: string): UiNode =>
+    note === undefined
+      ? node
+      : { kind: "stack", children: [node, { kind: "text", body: note, tone: "neutral", size: "sm" }] };
+
+  const dashboardChildren: UiNode[] = [
+    {
+      kind: "row",
+      children: [
+        sparklineStack({
+          kind: "sparkline",
+          label: "CPU",
+          latest: cpuLatest === null ? "--" : `${cpuLatest.toFixed(1)}%`,
+          values: points.map((point) => point.cpuUsedPercent),
+          min: 0,
+          max: 100,
+          tone: "info",
+        }),
+        sparklineStack({
+          kind: "sparkline",
+          label: "Memory",
+          latest: memLatest === null ? "--" : `${memLatest.toFixed(1)}%`,
+          values: points.map((point) => point.memUsedPercent),
+          min: 0,
+          max: 100,
+          tone: "neutral",
+        }),
+        sparklineStack(
+          {
+            kind: "sparkline",
+            label: "Temperature",
+            latest: thermalText === null ? "--" : thermalText,
+            values: points.map((point) => point.tempCelsius),
+            min: tempRange.min,
+            max: tempRange.max,
+            tone: tempTone,
+          },
+          thermalNote,
+        ),
+      ],
+    },
+  ];
+  if (hasGpuRow) {
+    dashboardChildren.push({
+      kind: "row",
+      children: [
+        {
+          kind: "sparkline",
+          label: "GPU temperature",
+          latest: gpuTempLatest === null ? "--" : `${gpuTempLatest.toFixed(1)}°C`,
+          values: points.map((point) => point.gpuTempCelsius ?? null),
+          min: gpuTempRange.min,
+          max: gpuTempRange.max,
+          tone: gpuTempTone,
+        },
+        {
+          kind: "sparkline",
+          label: hasVcn ? "iGPU video (VCN)" : "iGPU busy",
+          latest: busyLatest === null ? "--" : `${busyLatest.toFixed(1)}%`,
+          values: points.map((point) => (hasVcn ? (point.vcnBusyPercent ?? null) : (point.gpuBusyPercent ?? null))),
+          min: 0,
+          max: 100,
+          tone: "info",
+        },
+      ],
+    });
+  }
+  if (tempLatest === null && thermalText !== null) {
+    dashboardChildren.push({
+      kind: "text",
+      body: `Thermal ${thermalText}${thermalNote === undefined ? "" : ` · ${thermalNote}`}`,
+      tone: "neutral",
+      size: "sm",
+    });
+  }
+  if (rangeMs !== HISTORY_DEFAULT_RANGE_MS && input.historyMeta != null) {
+    dashboardChildren.unshift({
+      kind: "text",
+      body: formatResolution(input.historyMeta.resolutionMs, input.historyMeta.source),
+      tone: "neutral",
+      size: "sm",
+    });
+  }
+  const dashboardCard: UiNode = { kind: "card", title: "History", children: dashboardChildren };
+
+  const children: UiNode[] = [historyCard, dashboardCard];
+
+  if (input.byKind.length > 0) {
+    const total = input.byKind.reduce((sum, row) => sum + row.bytes, 0);
+    const max = Math.max(...input.byKind.map((row) => row.bytes), 1);
+    children.push({
+      kind: "rows",
+      rows: input.byKind.map((row) => ({
+        label: kindLabel(row.kind),
+        valueText: `${formatBytes(row.bytes)}${total > 0 ? ` · ${formatPercent(row.bytes / total)}` : ""}`,
+        barPercent: barPercent(row.bytes, max),
+        tone: "info" as const,
+      })),
+    });
+  }
+
+  children.push(
+    consumersRowsNode(
+      "Largest consumers",
+      "grouped by process tree",
+      input.consumers,
+      "Nothing above the reporting floor.",
+    ),
+  );
+  children.push({ kind: "text", body: ATTRIBUTION_TEXT, tone: "neutral", size: "sm" });
+
+  return { kind: "stack", children };
+}
+
+/* ------------------------------------------------------------------ */
+/* threads                                                             */
+/* ------------------------------------------------------------------ */
+
+export function buildThreadsSpec(threads: readonly Consumer[]): UiNode {
+  if (threads.length === 0) {
+    return {
+      kind: "card",
+      title: "No BB thread is holding memory",
+      children: [
+        {
+          kind: "text",
+          body: "Processes are matched to threads by their worktree path and argv. Nothing running right now belongs to a thread.",
+          tone: "neutral",
+          size: "sm",
+        },
+      ],
+    };
+  }
+  return {
+    kind: "stack",
+    children: [
+      consumersRowsNode("Memory by BB thread", "worktree paths matched to threads", threads, "No thread-owned processes.", true),
+      { kind: "text", body: ATTRIBUTION_TEXT, tone: "neutral", size: "sm" },
+    ],
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* activity log                                                        */
+/* ------------------------------------------------------------------ */
+
+export function buildActivitySpec(events: readonly GuardEvent[], options?: { nowMs?: number }): UiNode {
+  const nowMs = options?.nowMs ?? Date.now();
+  if (events.length === 0) {
+    return {
+      kind: "card",
+      title: "The guard has not had to do anything",
+      children: [
+        {
+          kind: "text",
+          body: "Every threshold crossing and every automatic action lands here, with the numbers that triggered it.",
+          tone: "neutral",
+          size: "sm",
+        },
+      ],
+    };
+  }
+  return {
+    kind: "rows",
+    title: "Activity",
+    hint: `${events.length} events`,
+    rows: events.map((event) => {
+      const stats =
+        `${formatBytes(event.headroomBytes)} headroom · ${formatPercent(event.usedFraction, 1)} used` +
+        (event.bytesFreed > 0 ? ` · ${formatBytes(event.bytesFreed)} released` : "");
+      return {
+        label: event.action.charAt(0).toUpperCase() + event.action.slice(1),
+        valueText: formatAgo(event.atMs, nowMs),
+        tone: levelTone(event.level),
+        sub: `${event.detail} ${stats}`,
+      };
+    }),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* services                                                            */
+/* ------------------------------------------------------------------ */
+
+const STATE_META: Record<MonitorState, { label: string; tone: Tone }> = {
+  up: { label: "Up", tone: "good" },
+  down: { label: "Down", tone: "critical" },
+  paused: { label: "Paused", tone: "neutral" },
+  pending: { label: "Pending", tone: "neutral" },
+};
+
+function formatUptime(percent: number | null): string {
+  return percent === null ? "--" : `${percent.toFixed(1)}%`;
+}
+
+export interface ServicesSpecInput {
+  monitors: readonly MonitorWithUptime[];
+  nowMs?: number;
+}
+
+export function buildServicesSpec(input: ServicesSpecInput): UiNode {
+  const nowMs = input.nowMs ?? Date.now();
+  if (input.monitors.length === 0) {
+    return {
+      kind: "card",
+      title: "No service monitors yet",
+      children: [
+        {
+          kind: "text",
+          body: "Add your first monitor above. Ballast probes it from this machine on your interval (minimum 30 seconds) and keeps the last 90 days of probe history for the uptime figures.",
+          tone: "neutral",
+          size: "sm",
+        },
+      ],
+    };
+  }
+
+  const cards: UiNode[] = input.monitors.map((view) => {
+    const { monitor, state } = view;
+    const meta = STATE_META[state];
+    const stripSummary = `${monitor.name}: ${state}, 24h uptime ${formatUptime(view.uptime24h)}, last checked ${formatAgo(view.lastCheckedAtMs, nowMs)}`;
+    const strip90 = view.strip90 !== undefined && view.strip90.length > 0 ? view.strip90 : null;
+    const children: UiNode[] = [
+      {
+        kind: "row",
+        children: [
+          {
+            kind: "pill",
+            text:
+              state === "down" && monitor.consecutiveFailures > 0
+                ? `${meta.label} · ${monitor.consecutiveFailures} failures`
+                : meta.label,
+            tone: meta.tone,
+          },
+          { kind: "text", body: monitor.url, tone: "neutral", size: "sm" },
+        ],
+      },
+      {
+        kind: "strip",
+        label: "24h",
+        values: view.strip60.map((point) => point.ok),
+        ariaLabel: stripSummary,
+      },
+    ];
+    if (strip90 !== null) {
+      children.push({
+        kind: "strip",
+        label: "90d",
+        values: strip90.map((point) => point.ok),
+        ariaLabel: `${monitor.name}: last 90 days, ${strip90.filter((point) => point.ok === true).length} ok days, ${strip90.filter((point) => point.ok === false).length} failed days, ${strip90.filter((point) => point.ok === null).length} days without a probe`,
+      });
+    }
+    children.push(
+      {
+        kind: "row",
+        children: [
+          {
+            kind: "metric",
+            label: "Latency",
+            value: view.lastLatencyMs === null ? "--" : `${view.lastLatencyMs} ms`,
+            note: formatAgo(view.lastCheckedAtMs, nowMs),
+            tone: "neutral",
+          },
+          { kind: "metric", label: "Uptime 24h", value: formatUptime(view.uptime24h), tone: "neutral" },
+          { kind: "metric", label: "Uptime 7d", value: formatUptime(view.uptime7d), tone: "neutral" },
+          { kind: "metric", label: "Interval", value: `${monitor.intervalSec}s`, tone: "neutral" },
+          {
+            kind: "metric",
+            label: "Status",
+            value: `${monitor.expectedMin}-${monitor.expectedMax}`,
+            tone: "neutral",
+          },
+        ],
+      },
+      {
+        kind: "row",
+        children: [
+          {
+            kind: "button",
+            label: "Edit",
+            action: { type: "monitor-edit", monitorId: monitor.id },
+            variant: "outline",
+            ariaLabel: `Edit ${monitor.name}`,
+          },
+          {
+            kind: "button",
+            label: monitor.enabled ? "Pause" : "Resume",
+            action: { type: "monitor-toggle", monitorId: monitor.id, enabled: !monitor.enabled },
+            variant: "outline",
+            ariaLabel: `${monitor.enabled ? "Pause" : "Resume"} ${monitor.name}`,
+          },
+        ],
+      },
+    );
+    return { kind: "card", title: monitor.name, children };
+  });
+
+  return { kind: "stack", children: cards };
+}

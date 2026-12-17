@@ -7,6 +7,7 @@
  */
 import { z } from "zod";
 import { validateMonitorUrl } from "./probes";
+import { uiNodeSchema } from "./ui-spec";
 
 /* ------------------------------------------------------------------ */
 /* Pressure                                                            */
@@ -651,4 +652,17 @@ export const rpcShape = {
     output: z.object({ threadId: z.string().nullable(), started: z.boolean(), message: z.string() }),
   },
   restoreThrottle: { input: z.null(), output: z.object({ ok: z.boolean(), message: z.string() }) },
+  // Generative-UI spec (additive, read-only): a bounded server-built node tree
+  // for the panel's observability tabs. Relief and Settings intentionally get
+  // no uiSpec: their execution/saving paths stay handwritten React.
+  uiSpec: {
+    input: z
+      .object({
+        tab: z.enum(["overview", "threads", "services", "log"]),
+        machine: z.string().max(128).optional(),
+        rangeMs: z.number().int().min(60_000).max(2_592_000_000).optional(),
+      })
+      .strict(),
+    output: z.object({ spec: uiNodeSchema, generatedAtMs: z.number() }),
+  },
 } as const;
