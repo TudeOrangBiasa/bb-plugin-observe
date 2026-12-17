@@ -1,0 +1,275 @@
+/**
+ * Thin shim over the read-only Go core (`bin/ballast-core`, sources in
+ * `go/ballast-core/`). Per-call spawn: the binary exits when done, so it
+ * costs nothing while idle. Every function here throws `GoCoreError` on any
+ * failure (missing binary, timeout, bad output) and the caller falls back
+ * to the TypeScript paths in `lib/memory.ts` / `lib/procs.ts`.
+ *
+ * This module only ever reads: `sample` reads /proc totals and `classify`
+ * reads the live process table. Nothing here acts on a process; grouping,
+ * authorization and relief stay in TypeScript (`lib/procs.ts`,
+ * `lib/relieve.ts`).
+ */
+import { execFile } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { platform } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+  PRESSURE_LEVELS,
+  PROCESS_KINDS,
+  type MemorySample,
+  type PressureLevel,
+  type ProcessRow,
+  type Thresholds,
+} from "./contract";
+
+const execFileAsync = promisify(execFile);
+
+export class GoCoreError extends Error {
+  override readonly name = "GoCoreError";
+}
+
+export const SAMPLE_TIMEOUT_MS = 5_000;
+export const CLASSIFY_TIMEOUT_MS = 15_000;
+/** Live classify JSON for a full process table; keep comfortably above it. */
+export const GO_CORE_MAX_BUFFER = 16 * 1024 * 1024;
+
+export interface GoSampleOutput {
+  atMs: number;
+  totalBytes: number;
+  freeBytes: number;
+  appBytes: number;
+  wiredBytes: number;
+  compressedBytes: number;
+  cachedFileBytes: number;
+  purgeableBytes: number;
+  headroomBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+  swapInRate: number;
+  swapOutRate: number;
+  compressionRatio: number;
+  kernelPressure: MemorySample["kernelPressure"];
+  usedFraction: number;
+  level: PressureLevel;
+  reason: string;
+  signals: Array<{ level: PressureLevel; detail: string; source: string }>;
+  thresholds: Thresholds;
+  cadenceMs: number;
+  sampleSeconds: number;
+  needsProcessTable: boolean;
+}
+
+export interface GoProcessRow {
+  pid: number;
+  ppid: number;
+  rssBytes: number;
+  ageSeconds: number;
+  cpuPercent: number;
+  user: string;
+  command: string;
+  name: string;
+  kind: string;
+  threadId: string | null;
+  port: number | null;
+}
+
+export interface GoClassifyOutput {
+  source: string;
+  count: number;
+  totalRssBytes: number;
+  processes: GoProcessRow[];
+}
+
+let cachedBin: string | null = null;
+let cachedEnvBin: string | undefined;
+
+/**
+ * Find the Go binary. Order: `BALLAST_CORE_BIN`, then `bin/ballast-core`
+ * relative to this module (covers both source layout `lib/` and the bundled
+ * `dist/` layout), then `./bin/ballast-core` under the working directory.
+ * A successful probe is cached for the life of the plugin load; failures
+ * are re-probed on the next call so building the binary late still works.
+ */
+export function resolveGoCoreBin(): string {
+  const envBin = process.env.BALLAST_CORE_BIN;
+  if (envBin !== undefined && envBin !== "") {
+    if (cachedBin !== null && cachedEnvBin === envBin) return cachedBin;
+    cachedEnvBin = envBin;
+    cachedBin = resolve(envBin);
+    return cachedBin;
+  }
+  if (cachedBin !== null && cachedEnvBin === undefined) return cachedBin;
+
+  if (platform() !== "linux") {
+    throw new GoCoreError(`ballast-core is linux-only (this host is ${platform()})`);
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(moduleDir, "..", "bin", "ballast-core"),
+    join(moduleDir, "bin", "ballast-core"),
+    join(moduleDir, "..", "..", "bin", "ballast-core"),
+    join(process.cwd(), "bin", "ballast-core"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.R_OK | constants.X_OK);
+      cachedEnvBin = undefined;
+      cachedBin = candidate;
+      return candidate;
+    } catch {
+      // Keep probing the next candidate.
+    }
+  }
+  throw new GoCoreError(`ballast-core binary not found (looked in ${candidates.join(", ")})`);
+}
+
+async function runGoCore<T>(args: string[], timeoutMs: number): Promise<T> {
+  const bin = resolveGoCoreBin();
+  let stdout: string;
+  try {
+    const result = await execFileAsync(bin, args, {
+      timeout: timeoutMs,
+      maxBuffer: GO_CORE_MAX_BUFFER,
+      encoding: "utf8",
+    });
+    stdout = result.stdout;
+  } catch (cause) {
+    const stderr =
+      cause !== null && typeof cause === "object" && "stderr" in cause
+        ? String((cause as { stderr?: unknown }).stderr ?? "").trim()
+        : "";
+    const message = cause instanceof Error ? cause.message : String(cause);
+    throw new GoCoreError(
+      `ballast-core ${args[0] ?? ""} failed: ${message}${stderr === "" ? "" : ` (${stderr.slice(0, 200)})`}`,
+    );
+  }
+  const line = stdout.trim().split("\n")[0] ?? "";
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (parsed === null || typeof parsed !== "object") {
+      throw new Error("stdout was not a JSON object");
+    }
+    return parsed as T;
+  } catch (cause) {
+    throw new GoCoreError(
+      `ballast-core ${args[0] ?? ""} returned unparseable output: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+    );
+  }
+}
+
+export interface GoSampleOptions {
+  sampleSeconds: number;
+  thresholds: Thresholds;
+  /** Previous swap counters, so the Go rate matches the TS cursor rule. */
+  previous: { swapInPages: number; swapOutPages: number; elapsedMs: number } | null;
+}
+
+export async function sampleGoCore(options: GoSampleOptions): Promise<GoSampleOutput> {
+  const t = options.thresholds;
+  const args = [
+    "sample",
+    "--sample-seconds",
+    String(options.sampleSeconds),
+    "--watch-percent",
+    String(t.watchPercent),
+    "--warn-percent",
+    String(t.warnPercent),
+    "--critical-percent",
+    String(t.criticalPercent),
+    "--min-headroom-gb",
+    String(t.minHeadroomGb),
+    "--swap-rate-mb-per-min",
+    String(t.swapRateMbPerMin),
+  ];
+  if (options.previous !== null) {
+    args.push(
+      "--prev-swapin-pages",
+      String(options.previous.swapInPages),
+      "--prev-swapout-pages",
+      String(options.previous.swapOutPages),
+      "--prev-elapsed-ms",
+      String(options.previous.elapsedMs),
+    );
+  }
+  const out = await runGoCore<GoSampleOutput>(args, SAMPLE_TIMEOUT_MS);
+  if (
+    typeof out.level !== "string" ||
+    !(PRESSURE_LEVELS as readonly string[]).includes(out.level) ||
+    !Array.isArray(out.signals) ||
+    typeof out.reason !== "string" ||
+    typeof out.totalBytes !== "number" ||
+    !Number.isFinite(out.totalBytes) ||
+    out.thresholds === null ||
+    typeof out.thresholds !== "object"
+  ) {
+    throw new GoCoreError("ballast-core sample returned an incomplete object");
+  }
+  return out;
+}
+
+export async function classifyGoCore(): Promise<GoClassifyOutput> {
+  const out = await runGoCore<GoClassifyOutput>(["classify", "--top", "0"], CLASSIFY_TIMEOUT_MS);
+  if (!Array.isArray(out.processes)) {
+    throw new GoCoreError("ballast-core classify returned no process list");
+  }
+  return out;
+}
+
+/** The Go sample fields, narrowed to the `MemorySample` contract. */
+export function goSampleToMemorySample(out: GoSampleOutput): MemorySample {
+  return {
+    atMs: out.atMs,
+    totalBytes: out.totalBytes,
+    freeBytes: out.freeBytes,
+    appBytes: out.appBytes,
+    wiredBytes: out.wiredBytes,
+    compressedBytes: out.compressedBytes,
+    cachedFileBytes: out.cachedFileBytes,
+    purgeableBytes: out.purgeableBytes,
+    headroomBytes: out.headroomBytes,
+    usedBytes: out.usedBytes,
+    swapTotalBytes: out.swapTotalBytes,
+    swapUsedBytes: out.swapUsedBytes,
+    swapInRate: out.swapInRate,
+    swapOutRate: out.swapOutRate,
+    compressionRatio: out.compressionRatio,
+    kernelPressure: out.kernelPressure ?? null,
+  };
+}
+
+const KIND_SET: ReadonlySet<string> = new Set(PROCESS_KINDS);
+
+/**
+ * Map Go rows into the `ProcessRow` shape `groupConsumers` consumes.
+ * Kinds the contract does not know become `other` (never a candidate),
+ * and rows without a usable pid are dropped.
+ */
+export function goProcessesToRows(out: GoClassifyOutput): ProcessRow[] {
+  const rows: ProcessRow[] = [];
+  for (const row of out.processes) {
+    if (typeof row.pid !== "number" || !Number.isFinite(row.pid)) continue;
+    rows.push({
+      pid: row.pid,
+      ppid: typeof row.ppid === "number" && Number.isFinite(row.ppid) ? row.ppid : 0,
+      rssBytes: typeof row.rssBytes === "number" && Number.isFinite(row.rssBytes) ? row.rssBytes : 0,
+      ageSeconds:
+        typeof row.ageSeconds === "number" && Number.isFinite(row.ageSeconds) ? row.ageSeconds : 0,
+      cpuPercent:
+        typeof row.cpuPercent === "number" && Number.isFinite(row.cpuPercent) ? row.cpuPercent : 0,
+      user: typeof row.user === "string" ? row.user : "",
+      command: typeof row.command === "string" ? row.command : "",
+      name: typeof row.name === "string" && row.name !== "" ? row.name : (row.command ?? ""),
+      kind: KIND_SET.has(row.kind) ? (row.kind as ProcessRow["kind"]) : "other",
+      threadId: typeof row.threadId === "string" ? row.threadId : null,
+      port: typeof row.port === "number" && Number.isFinite(row.port) ? row.port : null,
+    });
+  }
+  return rows;
+}

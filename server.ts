@@ -19,6 +19,7 @@
  * spawned at it.
  */
 import { exec } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -37,6 +38,13 @@ import {
   type Thresholds,
 } from "./lib/contract";
 import { sampleMemory, type RateCursor } from "./lib/memory";
+import {
+  GoCoreError,
+  classifyGoCore,
+  goProcessesToRows,
+  goSampleToMemorySample,
+  sampleGoCore,
+} from "./lib/gocore";
 import { DEFAULT_THRESHOLDS, evaluatePressure, usedFraction } from "./lib/pressure";
 import { groupByThread, groupConsumers, readProcesses, totalsByKind } from "./lib/procs";
 import { applyRelief, buildPlan, type RelieveConfig } from "./lib/relieve";
@@ -76,6 +84,8 @@ const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
 interface Config {
   thresholds: Thresholds;
   sampleSeconds: number;
+  /** Use the bundled read-only Go core when present; TypeScript otherwise. */
+  goCore: boolean;
   relieve: RelieveConfig;
   autoRelieve: "off" | "safe" | "aggressive";
   throttleFleet: boolean;
@@ -170,6 +180,11 @@ export default async function plugin(bb: BbPluginApi) {
       default: DEFAULT_THRESHOLDS.swapRateMbPerMin,
     },
     sampleSeconds: { type: "number", label: "Sample every (seconds)", default: 10 },
+    goCore: {
+      type: "boolean",
+      label: "Use the bundled Go core for sampling and process reads",
+      default: true,
+    },
     /**
      * Off by default, and it earned that.
      *
@@ -243,6 +258,7 @@ export default async function plugin(bb: BbPluginApi) {
         swapRateMbPerMin: values.swapRateMbPerMin,
       },
       sampleSeconds: Math.min(300, Math.max(5, values.sampleSeconds)),
+      goCore: values.goCore !== false,
       relieve: {
         protectedPorts: parsePorts(values.protectedPorts),
         exemptPatterns: parseLines(values.exemptPatterns),
@@ -298,6 +314,82 @@ export default async function plugin(bb: BbPluginApi) {
     return window.reduce((sum, entry) => sum + entry, 0) / window.length;
   }
 
+  /**
+   * One Go-core fallback warning per plugin load, never per tick: the guard
+   * samples on a timer, and a missing binary would otherwise spam the log
+   * at cadence. The TypeScript core then serves every read until reload.
+   */
+  let goCoreWarned = false;
+  function warnGoCoreOnce(cause: unknown): void {
+    if (goCoreWarned) return;
+    goCoreWarned = true;
+    bb.log.warn(
+      `ballast go core unavailable, using the TypeScript core: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+    );
+  }
+
+  /** Current swap counters, for advancing the rate cursor across Go calls. */
+  async function readSwapCounters(): Promise<{ swapInPages: number; swapOutPages: number } | null> {
+    try {
+      const text = await readFile("/proc/vmstat", "utf8");
+      const counters = new Map<string, number>();
+      for (const line of text.split("\n")) {
+        const [key, value] = line.split(/\s+/);
+        if (key !== undefined && value !== undefined) counters.set(key, Number(value));
+      }
+      return { swapInPages: counters.get("pswpin") ?? 0, swapOutPages: counters.get("pswpout") ?? 0 };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Tier decision from the Go core: level, reason and signals come from the
+   * binary (cadence and needsProcessTable are the same function of level the
+   * guard already applies). The swap cursor is passed in and advanced here
+   * because the Go sample output does not expose the raw counters; the
+   * existing rate smoothing still applies to the sample the panel shows.
+   */
+  async function readPressureGo(config: Config): Promise<Pressure> {
+    const current = await readSwapCounters();
+    const previous =
+      cursor !== null && current !== null
+        ? {
+            swapInPages: cursor.swapInPages,
+            swapOutPages: cursor.swapOutPages,
+            elapsedMs: Date.now() - cursor.atMs,
+          }
+        : null;
+    const out = await sampleGoCore({
+      sampleSeconds: config.sampleSeconds,
+      thresholds: config.thresholds,
+      previous,
+    });
+    if (current !== null) {
+      cursor = {
+        atMs: out.atMs,
+        swapInPages: current.swapInPages,
+        swapOutPages: current.swapOutPages,
+        pageSize: 4096,
+      };
+    }
+    const sample = goSampleToMemorySample(out);
+    const smoothed = {
+      ...sample,
+      swapInRate: smooth(recentSwapIn, sample.swapInRate),
+      swapOutRate: smooth(recentSwapOut, sample.swapOutRate),
+    };
+    return {
+      sample: smoothed,
+      level: out.level,
+      reason: out.reason,
+      signals: out.signals.map((signal) => ({ level: signal.level, detail: signal.detail })),
+      thresholds: config.thresholds,
+    };
+  }
+
   async function readPressure(config: Config, maxAgeMs = 0): Promise<Pressure> {
     // Serving a recent reading is not just a saving. Rates are deltas between
     // consecutive samples, so an extra out-of-band read — the sidebar chip
@@ -306,6 +398,17 @@ export default async function plugin(bb: BbPluginApi) {
     // where the worst of the spurious spikes came from.
     if (lastPressure !== null && Date.now() - lastPressure.sample.atMs < maxAgeMs) {
       return lastPressure;
+    }
+    if (config.goCore) {
+      try {
+        const pressure = await readPressureGo(config);
+        lastPressure = pressure;
+        return pressure;
+      } catch (cause) {
+        // Any Go failure (missing binary included) falls back to the
+        // TypeScript sample below; warn once per load, not per tick.
+        warnGoCoreOnce(cause);
+      }
     }
     const { sample, cursor: next } = await sampleMemory(cursor);
     cursor = next;
@@ -426,6 +529,30 @@ export default async function plugin(bb: BbPluginApi) {
   let snapshotCache: { at: number; value: Snapshot } | null = null;
   let snapshotInFlight: Promise<Snapshot> | null = null;
 
+  /**
+   * The process table, from the Go core when available. Rows are mapped into
+   * the same `ProcessRow` shape the TypeScript `ps` read produces, so
+   * grouping, attribution and planning downstream are unchanged; authorize()
+   * still re-checks every candidate against a fresh snapshot at relieve
+   * time, with all authorization logic in `lib/relieve.ts` (untouched).
+   * Any Go failure falls back
+   * to `readProcesses()` with the same one-warning-per-load rule.
+   */
+  async function readProcessRows(config: Config): Promise<ProcessRow[]> {
+    if (config.goCore) {
+      try {
+        const rows = goProcessesToRows(await classifyGoCore());
+        if (rows.length === 0) {
+          throw new GoCoreError("ballast-core classify returned an empty process table");
+        }
+        return rows;
+      } catch (cause) {
+        warnGoCoreOnce(cause);
+      }
+    }
+    return readProcesses();
+  }
+
   async function snapshot(config: Config, maxAgeMs = SNAPSHOT_TTL_MS): Promise<Snapshot> {
     if (snapshotCache !== null && Date.now() - snapshotCache.at < maxAgeMs) {
       return snapshotCache.value;
@@ -435,7 +562,7 @@ export default async function plugin(bb: BbPluginApi) {
     snapshotInFlight = (async () => {
       const [pressure, rawRows, { titles, pathsByThread }] = await Promise.all([
         readPressure(config),
-        readProcesses(),
+        readProcessRows(config),
         readThreadTitles(),
       ]);
       const rows = attributeByPath(rawRows, pathsByThread);
