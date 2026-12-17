@@ -6,10 +6,12 @@
  * to the TypeScript paths in `lib/memory.ts` / `lib/procs.ts`.
  *
  * This module only ever reads: `sample` reads /proc totals, `classify`
- * reads the live process table, and `group` rolls classified rows into
- * consumers/threads. Nothing here acts on a process; authorization and
- * relief stay in TypeScript (`lib/relieve.ts`), and every Go path falls
- * back to its TypeScript twin in `lib/procs.ts` / `lib/memory.ts`.
+ * reads the live process table, `group` rolls classified rows into
+ * consumers/threads, and `classify --group` (via `liveGroupGoCore`) does
+ * the live read, path attribution, and grouping in one spawn. Nothing here
+ * acts on a process; authorization and relief stay in TypeScript
+ * (`lib/relieve.ts`), and every Go path falls back to its TypeScript twin
+ * in `lib/procs.ts` / `lib/memory.ts`.
  */
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
@@ -36,6 +38,8 @@ export class GoCoreError extends Error {
 export const SAMPLE_TIMEOUT_MS = 5_000;
 export const CLASSIFY_TIMEOUT_MS = 15_000;
 export const GROUP_TIMEOUT_MS = 10_000;
+/** Live classify+attribute+group does classify's /proc read plus grouping; classify's ceiling covers it. */
+export const LIVEGROUP_TIMEOUT_MS = CLASSIFY_TIMEOUT_MS;
 /** Live classify JSON for a full process table; keep comfortably above it. */
 export const GO_CORE_MAX_BUFFER = 16 * 1024 * 1024;
 /** Stderr retained for diagnostics on the stdin spawn path; excess drains. */
@@ -363,6 +367,40 @@ export async function groupGoCore(
   return out;
 }
 
+export interface GoLiveGroupOutput {
+  source: string;
+  count: number;
+  rows: GoProcessRow[];
+  consumers: Consumer[];
+  threads: Consumer[];
+  byKind: Array<{ kind: string; bytes: number; count: number }>;
+}
+
+/**
+ * One-spawn live path: `classify --group` reads /proc, attributes threadIds
+ * by worktree path, and groups, all in the Go core. The thread catalog
+ * (titles + pathsByThread from the snapshot's thread cache) goes in on
+ * stdin as one JSON object; the reply carries the attributed classify rows
+ * plus the group triple in the usual shapes. Any failure (including an old
+ * binary that does not know `--group`) throws `GoCoreError` and the caller
+ * falls back to the classify + attribute + group spawns.
+ */
+export async function liveGroupGoCore(
+  titles: Map<string, string>,
+  paths: Array<{ threadId: string; path: string }>,
+): Promise<GoLiveGroupOutput> {
+  const input = JSON.stringify({ titles: Object.fromEntries(titles), paths });
+  const out = await runGoCoreWithStdin<GoLiveGroupOutput>(
+    ["classify", "--group", "--top", "0"],
+    input,
+    LIVEGROUP_TIMEOUT_MS,
+  );
+  if (!Array.isArray(out.rows) || !Array.isArray(out.consumers) || !Array.isArray(out.threads)) {
+    throw new GoCoreError("ballast-core classify --group returned an incomplete object");
+  }
+  return out;
+}
+
 export async function classifyGoCore(): Promise<GoClassifyOutput> {
   const out = await runGoCore<GoClassifyOutput>(["classify", "--top", "0"], CLASSIFY_TIMEOUT_MS);
   if (!Array.isArray(out.processes)) {
@@ -401,8 +439,17 @@ const KIND_SET: ReadonlySet<string> = new Set(PROCESS_KINDS);
  * and rows without a usable pid are dropped.
  */
 export function goProcessesToRows(out: GoClassifyOutput): ProcessRow[] {
+  return goRowsToProcessRows(out.processes);
+}
+
+/** Map a `classify --group` reply's rows into the `ProcessRow` shape. */
+export function goLiveGroupToRows(out: GoLiveGroupOutput): ProcessRow[] {
+  return goRowsToProcessRows(out.rows);
+}
+
+function goRowsToProcessRows(processes: GoProcessRow[]): ProcessRow[] {
   const rows: ProcessRow[] = [];
-  for (const row of out.processes) {
+  for (const row of processes) {
     if (typeof row.pid !== "number" || !Number.isFinite(row.pid)) continue;
     rows.push({
       pid: row.pid,
