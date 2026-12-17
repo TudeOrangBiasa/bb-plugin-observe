@@ -20,7 +20,7 @@ import {
   hostTsSamplingSource,
 } from "../lib/machine-target.ts";
 import { DashboardHistory, dashboardPointFromSample } from "../lib/dashboard-history.ts";
-import { memorySampleSchema } from "../lib/contract.ts";
+import { memorySampleSchema, rpcShape } from "../lib/contract.ts";
 
 const row = (command, threadId = null) => ({
   pid: 1,
@@ -148,6 +148,29 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
       cpuSpeedLimitPercent: 100,
     },
   );
+  // Healthy Mac that never recorded a warning prints only Note lines:
+  // thermal nominal, speed unknown (null, not invented as 100).
+  assert.deepEqual(
+    parsePmsetTherm(
+      "Note: No thermal warning level has been recorded\n" +
+        "Note: No performance warning level has been recorded\n" +
+        "Note: No CPU power status has been recorded\n",
+    ),
+    {
+      cpuCelsius: null,
+      gpuCelsius: null,
+      source: "pmset",
+      thermalPressure: "nominal",
+      cpuSpeedLimitPercent: null,
+    },
+  );
+  assert.deepEqual(parsePmsetTherm("Thermal Pressure: fair\nCPU_Speed_Limit: 85\n"), {
+    cpuCelsius: null,
+    gpuCelsius: null,
+    source: "pmset",
+    thermalPressure: "fair",
+    cpuSpeedLimitPercent: 85,
+  });
   assert.deepEqual(parsePmsetTherm("something else entirely"), {
     cpuCelsius: null,
     gpuCelsius: null,
@@ -171,6 +194,26 @@ test("temp rides the memory sample schema optionally (old payloads still validat
     }).success,
     true,
   );
+});
+
+test("rpc pressure/overview/history accept null input like {}, reject other non-objects", () => {
+  for (const method of ["pressure", "overview", "history"]) {
+    const input = rpcShape[method].input;
+    assert.equal(input.safeParse(null).success, true, `${method} must accept null`);
+    assert.equal(input.safeParse(undefined).success, true, `${method} must accept undefined`);
+    assert.equal(input.safeParse({}).success, true, `${method} must accept {}`);
+    assert.equal(
+      input.safeParse({ machine: "host_mac" }).success,
+      true,
+      `${method} must accept { machine }`,
+    );
+    assert.equal(input.safeParse("nope").success, false, `${method} must reject a string`);
+    assert.equal(input.safeParse(42).success, false, `${method} must reject a number`);
+    assert.equal(input.safeParse([]).success, false, `${method} must reject an array`);
+    assert.equal(input.safeParse({ bogus: 1 }).success, false, `${method} must reject unknown keys`);
+    // null parses to null, which handlers read as input?.machine === undefined.
+    assert.equal(input.safeParse(null).data?.machine, undefined);
+  }
 });
 
 test("detectLocalHostId matches hostname prefix and unique providerless host, refuses ambiguity", () => {

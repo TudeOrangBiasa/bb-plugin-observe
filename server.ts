@@ -151,7 +151,10 @@ function renderPressure(pressure: Pressure): string {
       (temp.cpuSpeedLimitPercent !== null && temp.cpuSpeedLimitPercent !== undefined)
     ) {
       lines.push(
-        `  Thermal    ${temp.thermalPressure ?? "--"} · speed ${temp.cpuSpeedLimitPercent ?? "--"}%`,
+        `  Thermal    ${temp.thermalPressure ?? "--"}` +
+          (temp.cpuSpeedLimitPercent !== null && temp.cpuSpeedLimitPercent !== undefined
+            ? ` · speed ${temp.cpuSpeedLimitPercent}%`
+            : ""),
       );
     }
   }

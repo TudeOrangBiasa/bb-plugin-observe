@@ -142,6 +142,11 @@ func readHwmonTemp(root string) TempSample {
 var (
 	thermalPressureRe = regexp.MustCompile(`Thermal Pressure:\s*(\S+)`)
 	cpuSpeedLimitRe   = regexp.MustCompile(`CPU_Speed_Limit:\s*([\d.]+)`)
+	// Healthy Macs that never recorded a warning print Note lines instead
+	// of the Thermal Pressure/CPU_Speed_Limit lines. No thermal warning
+	// recorded means nominal; no performance warning recorded leaves the
+	// speed limit unknown (null, never invented as 100).
+	noThermalWarningRe = regexp.MustCompile(`No thermal warning level has been recorded`)
 )
 
 // parsePmsetTherm parses `pmset -g therm` output. Shape mismatches
@@ -150,6 +155,8 @@ func parsePmsetTherm(text string) TempSample {
 	out := TempSample{Source: strPtr("pmset")}
 	if m := thermalPressureRe.FindStringSubmatch(text); m != nil {
 		out.ThermalPressure = &m[1]
+	} else if noThermalWarningRe.MatchString(text) {
+		out.ThermalPressure = strPtr("nominal")
 	}
 	if m := cpuSpeedLimitRe.FindStringSubmatch(text); m != nil {
 		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
