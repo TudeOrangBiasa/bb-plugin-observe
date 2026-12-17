@@ -100,7 +100,7 @@ function rate(current: number, previous: number, elapsedMs: number, pageSize: nu
   return ((current - previous) * pageSize) / (elapsedMs / 1000);
 }
 
-async function sampleDarwin(previous: RateCursor | null): Promise<SampleResult> {
+export async function sampleDarwin(previous: RateCursor | null): Promise<SampleResult> {
   const [vmStat, sysctl] = await Promise.all([
     run("vm_stat", { timeout: 5000 }),
     run("sysctl -n hw.memsize vm.swapusage kern.memorystatus_vm_pressure_level", { timeout: 5000 }),
