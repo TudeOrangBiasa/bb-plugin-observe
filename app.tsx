@@ -347,14 +347,14 @@ function BallastPage() {
       <PressureBand pressure={pressure} />
       <GuardBanner overview={data} onOpenSettings={() => setTab("settings")} />
 
-      <nav className="flex shrink-0 gap-1 border-b border-border px-3 py-1.5">
+      <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-3 py-1.5">
         {TABS.map((entry) => (
           <button
             key={entry.id}
             type="button"
             onClick={() => setTab(entry.id)}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium",
+              "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium",
               tab === entry.id
                 ? "bg-muted text-foreground"
                 : "text-muted-foreground hover:text-foreground",
