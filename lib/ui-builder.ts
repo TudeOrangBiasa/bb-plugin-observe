@@ -57,6 +57,10 @@ export function joinConsumerSub(caption: string | null, rest: readonly string[])
   return joined;
 }
 
+/** Below this share of total RAM the largest-consumers bar chart is not
+ *  worth drawing; the card shows a quiet-state sentence instead. */
+export const LARGE_CONSUMER_SHARE_THRESHOLD = 0.02;
+
 /** True when a consumer group belongs on the Phase 4 "Needs attention" card. */
 export function consumerNeedsAttention(consumer: Consumer): boolean {
   if (
@@ -555,9 +559,31 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
       size: "sm",
     });
   }
-  const dashboardCard: UiNode = { kind: "card", title: "History", children: dashboardChildren };
+  // Each sparkline gets its own card instead of all charts piling into one
+  // History card: on narrow panels the stacked rows read as one tall wall,
+  // while per-chart cards let the reader find a single series quickly.
+  // Non-row notes (resolution/thermal text) fold into the first card.
+  const sparklineCards: UiNode[] = [];
+  const dashboardExtras: UiNode[] = [];
+  for (const child of dashboardChildren) {
+    if (child.kind === "row") {
+      for (const item of child.children) {
+        sparklineCards.push({ kind: "card", children: [item] });
+      }
+    } else {
+      dashboardExtras.push(child);
+    }
+  }
+  if (sparklineCards.length > 0 && dashboardExtras.length > 0) {
+    const first = sparklineCards[0];
+    if (first.kind === "card") first.children.unshift(...dashboardExtras);
+  }
+  const dashboardCards: UiNode[] =
+    sparklineCards.length > 0
+      ? sparklineCards
+      : [{ kind: "card", title: "History", children: dashboardChildren }];
 
-  const children: UiNode[] = [historyCard, dashboardCard];
+  const children: UiNode[] = [historyCard, ...dashboardCards];
 
   if (input.byKind.length > 0) {
     children.push({
@@ -578,22 +604,38 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
 
   if (input.consumers.length > 0) {
     const topConsumers = [...input.consumers].sort((a, b) => b.bytes - a.bytes).slice(0, 8);
-    children.push({
-      kind: "card",
-      title: "Largest consumers (RAM)",
-      children: [
-        {
-          kind: "chart",
-          chartKind: "bar",
-          labels: topConsumers.map((consumer) =>
-            consumer.label.length > 18 ? `${consumer.label.slice(0, 17)}…` : consumer.label,
-          ),
-          series: [{ name: "RAM", values: topConsumers.map((consumer) => consumer.bytes) }],
-          unit: "bytes",
-          source: "largest consumers",
-        },
-      ],
-    });
+    const topShare = sample.totalBytes > 0 ? topConsumers[0].bytes / sample.totalBytes : 0;
+    if (topShare < LARGE_CONSUMER_SHARE_THRESHOLD) {
+      children.push({
+        kind: "card",
+        title: "Largest consumers (RAM)",
+        children: [
+          {
+            kind: "text",
+            body: `No large consumers right now — the largest group is ${topConsumers[0].label} at ${formatBytes(topConsumers[0].bytes)} (${formatPercent(topShare)} of RAM).`,
+            tone: "neutral",
+            size: "sm",
+          },
+        ],
+      });
+    } else {
+      children.push({
+        kind: "card",
+        title: "Largest consumers (RAM)",
+        children: [
+          {
+            kind: "chart",
+            chartKind: "bar",
+            labels: topConsumers.map((consumer) =>
+              consumer.label.length > 18 ? `${consumer.label.slice(0, 17)}…` : consumer.label,
+            ),
+            series: [{ name: "RAM", values: topConsumers.map((consumer) => consumer.bytes) }],
+            unit: "bytes",
+            source: "largest consumers",
+          },
+        ],
+      });
+    }
   }
 
   if (input.byKind.length > 0) {

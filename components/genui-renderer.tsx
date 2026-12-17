@@ -281,7 +281,7 @@ function ChartView({ node }: { node: ChartNode }) {
     return (
       <div className="flex h-24 items-end gap-[3px]" role="img" aria-label={ariaLabel}>
         {(node.labels).map((label, index) => (
-          <div key={`${label}-${index}`} className="flex min-w-0 flex-1 items-end gap-[1px]" title={label}>
+          <div key={`${label}-${index}`} className="flex h-full min-w-0 flex-1 items-end gap-[1px]" title={label}>
             {node.series.map((entry, seriesIndex) => {
               const value = entry.values[index];
               return (
