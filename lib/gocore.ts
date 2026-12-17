@@ -5,12 +5,13 @@
  * failure (missing binary, timeout, bad output) and the caller falls back
  * to the TypeScript paths in `lib/memory.ts` / `lib/procs.ts`.
  *
- * This module only ever reads: `sample` reads /proc totals and `classify`
- * reads the live process table. Nothing here acts on a process; grouping,
- * authorization and relief stay in TypeScript (`lib/procs.ts`,
- * `lib/relieve.ts`).
+ * This module only ever reads: `sample` reads /proc totals, `classify`
+ * reads the live process table, and `group` rolls classified rows into
+ * consumers/threads. Nothing here acts on a process; authorization and
+ * relief stay in TypeScript (`lib/relieve.ts`), and every Go path falls
+ * back to its TypeScript twin in `lib/procs.ts` / `lib/memory.ts`.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -19,6 +20,7 @@ import { promisify } from "node:util";
 import {
   PRESSURE_LEVELS,
   PROCESS_KINDS,
+  type Consumer,
   type MemorySample,
   type PressureLevel,
   type ProcessRow,
@@ -33,8 +35,13 @@ export class GoCoreError extends Error {
 
 export const SAMPLE_TIMEOUT_MS = 5_000;
 export const CLASSIFY_TIMEOUT_MS = 15_000;
+export const GROUP_TIMEOUT_MS = 10_000;
 /** Live classify JSON for a full process table; keep comfortably above it. */
 export const GO_CORE_MAX_BUFFER = 16 * 1024 * 1024;
+/** Stderr retained for diagnostics on the stdin spawn path; excess drains. */
+const STDERR_RETAIN_BYTES = 64 * 1024;
+/** Grace after SIGTERM before SIGKILL escalation on the stdin spawn path. */
+const KILL_GRACE_MS = 500;
 
 export interface GoSampleOutput {
   atMs: number;
@@ -128,6 +135,23 @@ export function resolveGoCoreBin(): string {
   throw new GoCoreError(`ballast-core binary not found (looked in ${candidates.join(", ")})`);
 }
 
+function parseGoCoreOutput<T>(args: string[], stdout: string): T {
+  const line = stdout.trim().split("\n")[0] ?? "";
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (parsed === null || typeof parsed !== "object") {
+      throw new Error("stdout was not a JSON object");
+    }
+    return parsed as T;
+  } catch (cause) {
+    throw new GoCoreError(
+      `ballast-core ${args[0] ?? ""} returned unparseable output: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+    );
+  }
+}
+
 async function runGoCore<T>(args: string[], timeoutMs: number): Promise<T> {
   const bin = resolveGoCoreBin();
   let stdout: string;
@@ -148,20 +172,119 @@ async function runGoCore<T>(args: string[], timeoutMs: number): Promise<T> {
       `ballast-core ${args[0] ?? ""} failed: ${message}${stderr === "" ? "" : ` (${stderr.slice(0, 200)})`}`,
     );
   }
-  const line = stdout.trim().split("\n")[0] ?? "";
-  try {
-    const parsed: unknown = JSON.parse(line);
-    if (parsed === null || typeof parsed !== "object") {
-      throw new Error("stdout was not a JSON object");
-    }
-    return parsed as T;
-  } catch (cause) {
-    throw new GoCoreError(
-      `ballast-core ${args[0] ?? ""} returned unparseable output: ${
-        cause instanceof Error ? cause.message : String(cause)
-      }`,
-    );
-  }
+  return parseGoCoreOutput<T>(args, stdout);
+}
+
+/**
+ * Like `runGoCore`, but writes `input` to the child's stdin first.
+ * `execFile`'s `input` option is not honoured by this Node version (the
+ * child blocks reading an inherited stdin instead), so stdin is written
+ * explicitly via `spawn`, with the same timeout and buffer ceiling
+ * enforced by hand.
+ */
+async function runGoCoreWithStdin<T>(
+  args: string[],
+  input: string,
+  timeoutMs: number,
+): Promise<T> {
+  const bin = resolveGoCoreBin();
+  const stdout = await new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+    let closed = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    const killChild = (): void => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Child already gone; the close handler owns final cleanup.
+      }
+      // Escalate if the child ignores SIGTERM. This timer deliberately
+      // outlives settlement: fail() only stops the timeout timer, and
+      // close() clears this one, so a hung child cannot leak past grace.
+      if (killTimer !== null) return;
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        if (!closed) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already reaped between the check and the kill.
+          }
+        }
+      }, KILL_GRACE_MS);
+      killTimer.unref?.();
+    };
+    const fail = (cause: unknown): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(
+        cause instanceof GoCoreError
+          ? cause
+          : new GoCoreError(
+              `ballast-core ${args[0] ?? ""} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+            ),
+      );
+    };
+    const timer = setTimeout(() => {
+      killChild();
+      fail(new GoCoreError(`ballast-core ${args[0] ?? ""} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.on("error", (cause) => {
+      killChild();
+      fail(cause);
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      outBytes += chunk.length;
+      if (outBytes > GO_CORE_MAX_BUFFER) {
+        killChild();
+        fail(new GoCoreError(`ballast-core ${args[0] ?? ""} exceeded max output buffer`));
+        return;
+      }
+      outChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      // Retain only the first 64 KiB for diagnostics (the exit path slices
+      // 200 chars); keep draining so a flooding child never blocks on the
+      // pipe, and stop retaining entirely once settled.
+      if (settled || errBytes >= STDERR_RETAIN_BYTES) return;
+      const keep = Math.min(chunk.length, STDERR_RETAIN_BYTES - errBytes);
+      errChunks.push(chunk.subarray(0, keep));
+      errBytes += keep;
+    });
+    child.on("close", (code) => {
+      closed = true;
+      clearTimeout(timer);
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (settled) return;
+      settled = true;
+      if (code !== 0) {
+        const stderr = Buffer.concat(errChunks).toString("utf8").trim().slice(0, 200);
+        rejectPromise(
+          new GoCoreError(
+            `ballast-core ${args[0] ?? ""} failed with exit code ${code}${stderr === "" ? "" : ` (${stderr})`}`,
+          ),
+        );
+        return;
+      }
+      resolvePromise(Buffer.concat(outChunks).toString("utf8"));
+    });
+    child.stdin.on("error", (cause) => {
+      killChild();
+      fail(cause);
+    });
+    child.stdin.end(input);
+  });
+  return parseGoCoreOutput<T>(args, stdout);
 }
 
 export interface GoSampleOptions {
@@ -210,6 +333,32 @@ export async function sampleGoCore(options: GoSampleOptions): Promise<GoSampleOu
     typeof out.thresholds !== "object"
   ) {
     throw new GoCoreError("ballast-core sample returned an incomplete object");
+  }
+  return out;
+}
+
+export interface GoGroupOutput {
+  consumers: Consumer[];
+  threads: Consumer[];
+  byKind: Array<{ kind: string; bytes: number; count: number }>;
+}
+
+/**
+ * Roll classified rows into consumers/threads with the Go `group`
+ * subcommand, mirroring `groupConsumers`/`groupByThread` in
+ * `lib/procs.ts`. The rows and thread titles go in on stdin as one JSON
+ * object; the reply is one JSON object with the same `Consumer` shape the
+ * TypeScript grouping produces. Any failure throws `GoCoreError` and the
+ * caller falls back to the TypeScript grouping.
+ */
+export async function groupGoCore(
+  rows: ProcessRow[],
+  titles: Map<string, string>,
+): Promise<GoGroupOutput> {
+  const input = JSON.stringify({ rows, titles: Object.fromEntries(titles) });
+  const out = await runGoCoreWithStdin<GoGroupOutput>(["group"], input, GROUP_TIMEOUT_MS);
+  if (!Array.isArray(out.consumers) || !Array.isArray(out.threads) || !Array.isArray(out.byKind)) {
+    throw new GoCoreError("ballast-core group returned an incomplete object");
   }
   return out;
 }
