@@ -99,6 +99,8 @@ func runSample(args []string) error {
 	// Darwin cpu fixtures: --top-file text is parsed for the second CPU
 	// usage line; --darwin-loadavg-file / --darwin-cores-file mirror
 	// `sysctl -n vm.loadavg` / `sysctl -n hw.logicalcpu` output.
+	pmsetFile := fs.String("pmset-file", "", "darwin `pmset -g therm` text file (temp/thermal)")
+	hwmonRoot := fs.String("hwmon-root", "/sys/class/hwmon", "hwmon root for linux temperature sensors")
 	topFile := fs.String("top-file", "", "darwin `top -l 2 -s 1 -n 0` text file (cpu percents)")
 	darwinLoadavgFile := fs.String("darwin-loadavg-file", "", "darwin vm.loadavg text file: \"{ 1.23 4.56 7.89 }\"")
 	darwinCoresFile := fs.String("darwin-cores-file", "", "darwin hw.logicalcpu text file")
@@ -184,6 +186,16 @@ func runSample(args []string) error {
 			coresText = execDarwinTool("/usr/sbin/sysctl", 5*time.Second, "-n", "hw.logicalcpu")
 		}
 		sample.Cpu = buildDarwinCpu(topText, loadText, coresText)
+		pmsetText := ""
+		if *pmsetFile != "" {
+			if b, rerr := os.ReadFile(*pmsetFile); rerr == nil {
+				pmsetText = string(b)
+			}
+		} else if liveDarwin {
+			pmsetText = execDarwinTool("/usr/bin/pmset", 5*time.Second, "-g", "therm")
+		}
+		t := parsePmsetTherm(pmsetText)
+		sample.Temp = &t
 	} else {
 		data, err := os.ReadFile(*meminfoPath)
 		if err != nil {
@@ -211,6 +223,8 @@ func runSample(args []string) error {
 			}
 		}
 		sample.Cpu = buildLinuxCpu(curCpu, prevCpuCounters, cpuElapsedMs, nil, runtime.NumCPU())
+		t := readHwmonTemp(*hwmonRoot)
+		sample.Temp = &t
 	}
 	pressure := evaluatePressure(sample, thresholds)
 	var load *LoadAvg

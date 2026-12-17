@@ -11,6 +11,7 @@ import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { HistoryChart, PressureBand, StatTile } from "@/components/meter";
 import { AttributionNote, ConsumerList, EmptyState, KindBand } from "@/components/consumers";
+import { Dashboard } from "@/components/dashboard";
 import { ReliefPanel } from "@/components/relief-panel";
 import { SettingsPanel } from "@/components/settings-panel";
 import { publishRailReading, railIcon } from "@/components/rail-icon";
@@ -290,6 +291,7 @@ function BallastPage() {
         {tab === "overview" ? (
           <>
             <HistoryChart history={data.history} pressure={pressure} />
+            <Dashboard machineId={selectedMachineId} pressure={pressure} />
             <KindBand byKind={data.byKind} total={consumerTotal} />
             <ConsumerList
               title="Largest consumers"

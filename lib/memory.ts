@@ -15,10 +15,11 @@
  * question this module exists to ask.
  */
 import { exec } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { cpus, platform } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import type { CpuCounters, CpuSample, MemorySample } from "./contract";
+import type { CpuCounters, CpuSample, MemorySample, TempSample } from "./contract";
 
 const run = promisify(exec);
 
@@ -205,6 +206,119 @@ export function parseVmLoadavg(text: string): Pick<CpuSample, "load1" | "load5" 
   return { load1: Number(match[1]), load5: Number(match[2]), load15: Number(match[3]) };
 }
 
+/* ------------------------------------------------------------------ */
+/* Temperature                                                          */
+/*                                                                      */
+/* Linux: /sys/class/hwmon sensors (millidegrees). Prefer k10temp      */
+/* "Tctl", else the first package/core/tctl sensor on coretemp or      */
+/* k10temp; GPU from amdgpu "edge". Darwin has no unprivileged         */
+/* Celsius sensor on Apple Silicon, so `pmset -g therm` pressure and   */
+/* speed limit stand in. Go twin: go/ballast-core/temp.go.             */
+/* ------------------------------------------------------------------ */
+
+export interface HwmonSensor {
+  label: string;
+  milliCelsius: number;
+}
+
+export interface HwmonDevice {
+  name: string;
+  sensors: HwmonSensor[];
+}
+
+const NO_TEMP: TempSample = { cpuCelsius: null, gpuCelsius: null, source: null };
+
+/** Pure hwmon selection over already-read devices, in device order. */
+export function parseHwmonSensors(devices: readonly HwmonDevice[]): TempSample {
+  let cpu: { value: number; source: string } | null = null;
+  let gpu: { value: number } | null = null;
+  for (const device of devices) {
+    for (const sensor of device.sensors) {
+      if (!Number.isFinite(sensor.milliCelsius)) continue;
+      const celsius = sensor.milliCelsius / 1000;
+      if (device.name === "amdgpu" && sensor.label === "edge" && gpu === null) {
+        gpu = { value: celsius };
+      }
+      if (device.name === "k10temp" && sensor.label === "Tctl") {
+        cpu = { value: celsius, source: `k10temp ${sensor.label}` };
+      }
+    }
+  }
+  if (cpu === null) {
+    for (const device of devices) {
+      if (device.name !== "coretemp" && device.name !== "k10temp") continue;
+      const sensor = device.sensors.find(
+        (entry) => /package|core|tctl/i.test(entry.label) && Number.isFinite(entry.milliCelsius),
+      );
+      if (sensor !== undefined) {
+        cpu = {
+          value: sensor.milliCelsius / 1000,
+          source: sensor.label === "" ? device.name : `${device.name} ${sensor.label}`,
+        };
+        break;
+      }
+    }
+  }
+  return {
+    cpuCelsius: cpu?.value ?? null,
+    gpuCelsius: gpu?.value ?? null,
+    source: cpu?.source ?? null,
+  };
+}
+
+/** Read every hwmon device under `root`; any failure degrades to nulls. */
+export async function readHwmonTemp(root = "/sys/class/hwmon"): Promise<TempSample> {
+  try {
+    const entries = await readdir(root);
+    const devices: HwmonDevice[] = [];
+    for (const entry of entries.filter((name) => /^hwmon\d+$/.test(name)).sort()) {
+      const dir = join(root, entry);
+      let name = "";
+      try {
+        name = (await readFile(join(dir, "name"), "utf8")).trim();
+      } catch {
+        continue;
+      }
+      const sensors: HwmonSensor[] = [];
+      for (let index = 1; index <= 16; index += 1) {
+        let raw: string;
+        try {
+          raw = await readFile(join(dir, `temp${index}_input`), "utf8");
+        } catch {
+          continue;
+        }
+        const milliCelsius = Number(raw.trim());
+        if (!Number.isFinite(milliCelsius)) continue;
+        let label = "";
+        try {
+          label = (await readFile(join(dir, `temp${index}_label`), "utf8")).trim();
+        } catch {
+          label = "";
+        }
+        sensors.push({ label, milliCelsius });
+      }
+      devices.push({ name, sensors });
+    }
+    return parseHwmonSensors(devices);
+  } catch {
+    return { ...NO_TEMP };
+  }
+}
+
+/** `pmset -g therm` output -> temp with pressure/speed, never an error. */
+export function parsePmsetTherm(text: string): TempSample {
+  const pressure = /Thermal Pressure:\s*(\S+)/.exec(text)?.[1] ?? null;
+  const speedText = /CPU_Speed_Limit:\s*([\d.]+)/.exec(text)?.[1];
+  const speed = speedText === undefined ? NaN : Number(speedText);
+  return {
+    cpuCelsius: null,
+    gpuCelsius: null,
+    source: "pmset",
+    thermalPressure: pressure,
+    cpuSpeedLimitPercent: Number.isFinite(speed) ? speed : null,
+  };
+}
+
 function rate(current: number, previous: number, elapsedMs: number, pageSize: number): number {
   // A counter that went backwards means the machine rebooted or the cursor is
   // from a previous plugin load. Report nothing rather than a fabricated spike.
@@ -220,13 +334,18 @@ export async function sampleDarwin(previous: RateCursor | null): Promise<SampleR
   const topPromise = run("/usr/bin/top -l 2 -s 1 -n 0", { timeout: 8000 })
     .then((result) => result.stdout)
     .catch(() => "");
-  const [vmStat, sysctl, topText] = await Promise.all([
+  // Thermal pressure is best-effort: a pmset failure degrades to nulls.
+  const pmsetPromise = run("/usr/bin/pmset -g therm", { timeout: 5000 })
+    .then((result) => result.stdout)
+    .catch(() => "");
+  const [vmStat, sysctl, topText, pmsetText] = await Promise.all([
     run("vm_stat", { timeout: 5000 }),
     run(
       "sysctl -n hw.memsize vm.swapusage kern.memorystatus_vm_pressure_level vm.loadavg hw.logicalcpu",
       { timeout: 5000 },
     ),
     topPromise,
+    pmsetPromise,
   ]);
   const { pageSize, pages } = parseVmStat(vmStat.stdout);
   const [memsizeLine, swapLine, pressureLine, loadavgLine, coresLine] = sysctl.stdout.split("\n");
@@ -296,6 +415,7 @@ export async function sampleDarwin(previous: RateCursor | null): Promise<SampleR
         cores: Number.isFinite(coresValue) && coresValue > 0 ? coresValue : null,
         counters: null,
       },
+      temp: parsePmsetTherm(pmsetText),
     },
   };
 }
@@ -311,11 +431,12 @@ export function parseMeminfo(text: string): Map<string, number> {
 }
 
 async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
-  const [meminfoText, vmstatText, statText, loadavgText] = await Promise.all([
+  const [meminfoText, vmstatText, statText, loadavgText, temp] = await Promise.all([
     readFile("/proc/meminfo", "utf8"),
     readFile("/proc/vmstat", "utf8").catch(() => ""),
     readFile("/proc/stat", "utf8").catch(() => ""),
     readFile("/proc/loadavg", "utf8").catch(() => ""),
+    readHwmonTemp(),
   ]);
   const info = parseMeminfo(meminfoText);
   const get = (key: string): number => info.get(key) ?? 0;
@@ -376,6 +497,7 @@ async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
         cores: cpus().length,
         counters: cpuCounters,
       },
+      temp,
     },
   };
 }

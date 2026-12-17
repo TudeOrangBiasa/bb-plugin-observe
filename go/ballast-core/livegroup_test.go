@@ -108,6 +108,37 @@ func TestAttributeByPathMatchesTSFixtures(t *testing.T) {
 			wantIDs: []*string{strPtrForTest("thr_empty0001")},
 		},
 		{
+			name: "path shared by two threads is ambiguous and dropped",
+			rows: []ProcessRow{{PID: 1, Command: "node /home/u/.bb/workspaces/personal/app.js"}},
+			paths: []threadPath{
+				{ThreadID: "thr_helper01", Path: "/home/u/.bb/workspaces/personal"},
+				{ThreadID: "thr_real0001", Path: "/home/u/.bb/workspaces/personal"},
+			},
+			wantIDs: []*string{nil},
+		},
+		{
+			name: "unique nested path wins over ambiguous shared parent",
+			rows: []ProcessRow{
+				{PID: 1, Command: "node /ws/nested/app.js"},
+				{PID: 2, Command: "node /ws/other.js"},
+			},
+			paths: []threadPath{
+				{ThreadID: "thr_a0000001", Path: "/ws"},
+				{ThreadID: "thr_b0000001", Path: "/ws"},
+				{ThreadID: "thr_nested01", Path: "/ws/nested"},
+			},
+			wantIDs: []*string{strPtrForTest("thr_nested01"), nil},
+		},
+		{
+			name: "duplicate path for the same thread is not ambiguous",
+			rows: []ProcessRow{{PID: 1, Command: "node /home/u/work/app.js"}},
+			paths: []threadPath{
+				{ThreadID: "thr_same0001", Path: "/home/u/work"},
+				{ThreadID: "thr_same0001", Path: "/home/u/work"},
+			},
+			wantIDs: []*string{strPtrForTest("thr_same0001")},
+		},
+		{
 			// JS String.length counts UTF-16 code units: "/😀😀" is 5 in JS
 			// but 9 UTF-8 bytes, while "/abcde" is 6 in both. The ASCII path
 			// must win, which only holds with UTF-16 length ordering.

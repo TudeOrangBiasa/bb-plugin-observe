@@ -17,11 +17,13 @@ import {
   pressureLevelSchema,
   processKindSchema,
   processSchema,
+  samplingSourceSchema,
+  tempSampleSchema,
   thresholdsSchema,
 } from "./contract";
 
-export const samplingSourceSchema = z.enum(["go-darwin", "ts-darwin"]);
-export type SamplingSource = z.infer<typeof samplingSourceSchema>;
+export { samplingSourceSchema };
+export type { SamplingSource } from "./contract";
 
 /**
  * Rows returned over host RPC are capped (see host.ts): consumers,
@@ -83,6 +85,8 @@ const sampleOutputSchema = z
     pageSize: z.number().nullable(),
     /** Additive CPU field (percents from `top`, loads, cores; counters null on darwin). */
     cpu: cpuSampleSchema.nullable().optional(),
+    /** Additive temp field (hwmon Celsius on linux, pmset thermal on darwin). */
+    temp: tempSampleSchema.nullable().optional(),
   })
   .strict();
 export type HostSampleOutput = z.infer<typeof sampleOutputSchema>;

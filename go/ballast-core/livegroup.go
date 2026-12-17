@@ -61,23 +61,45 @@ func utf16Len(s string) int {
 	return n
 }
 
-// attributeByPath mirrors server.ts attributeByPath (467-480) exactly:
-// empty paths is a no-op returning the rows unchanged; otherwise paths are
-// sorted by length descending (stable for equal lengths, so the earlier
-// catalog entry wins a tie), each row that already carries a threadId is
-// left untouched, and a row without one takes the threadId of the first
-// sorted entry whose path is a substring of its command. The input slice
-// is not mutated; matched rows are copies.
+// attributeByPath mirrors lib/procs.ts attributeByPath exactly: empty
+// paths is a no-op returning the rows unchanged. An exact path claimed by
+// more than one distinct threadId is ambiguous (many threads share one
+// personal-workspace path) and is dropped entirely, so no row is captioned
+// with an arbitrary thread. Among the surviving unique paths, length
+// descending order (stable for equal lengths, so the earlier catalog
+// entry wins a tie) means a unique nested path still beats a unique
+// parent; each row that already carries a threadId is left untouched, and
+// a row without one takes the threadId of the first surviving entry whose
+// path is a substring of its command. The input slice is not mutated;
+// matched rows are copies.
 func attributeByPath(rows []ProcessRow, paths []threadPath) []ProcessRow {
 	if len(paths) == 0 {
+		return rows
+	}
+	ownersByPath := map[string]map[string]bool{}
+	for _, p := range paths {
+		owners := ownersByPath[p.Path]
+		if owners == nil {
+			owners = map[string]bool{}
+			ownersByPath[p.Path] = owners
+		}
+		owners[p.ThreadID] = true
+	}
+	unique := make([]threadPath, 0, len(paths))
+	for _, p := range paths {
+		if len(ownersByPath[p.Path]) == 1 {
+			unique = append(unique, p)
+		}
+	}
+	if len(unique) == 0 {
 		return rows
 	}
 	type scoredPath struct {
 		entry  threadPath
 		length int
 	}
-	scored := make([]scoredPath, len(paths))
-	for i, p := range paths {
+	scored := make([]scoredPath, len(unique))
+	for i, p := range unique {
 		scored[i] = scoredPath{entry: p, length: utf16Len(p.Path)}
 	}
 	sort.SliceStable(scored, func(i, j int) bool {
