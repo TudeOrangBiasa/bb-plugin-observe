@@ -75,6 +75,100 @@ type Consumer struct {
 	ThreadID     *string     `json:"threadId"`
 	ThreadTitle  *string     `json:"threadTitle"`
 	Port         *int        `json:"port"`
+	// Phase 4: sum of present member instants, nil when none present.
+	InstantCPUPercent *float64 `json:"instantCpuPercent"`
+	// Phase 4: any member's exe was deleted while running.
+	DeletedExe bool `json:"deletedExe,omitempty"`
+}
+
+// isShimCommand mirrors lib/procs.ts isShimCommand.
+func isShimCommand(command, name string) bool {
+	return name == "containerd-shim-runc-v2" || strings.Contains(command, "containerd-shim-runc-v2")
+}
+
+// dominantContainerIDShort mirrors lib/procs.ts dominantContainerIdShort:
+// the shim root's id, else the sole distinct member id, else a strict
+// majority id, else nil.
+func dominantContainerIDShort(root ProcessRow, members []ProcessRow) *string {
+	if root.ContainerIDShort != nil && isShimCommand(root.Command, root.Name) {
+		return root.ContainerIDShort
+	}
+	counts := map[string]int{}
+	var order []string
+	for _, member := range members {
+		if member.ContainerIDShort == nil {
+			continue
+		}
+		id := *member.ContainerIDShort
+		if _, seen := counts[id]; !seen {
+			order = append(order, id)
+		}
+		counts[id]++
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	if len(counts) == 1 {
+		id := order[0]
+		return &id
+	}
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	var best *string
+	bestCount := 0
+	tied := false
+	for _, id := range order {
+		count := counts[id]
+		if count > bestCount {
+			v := id
+			best = &v
+			bestCount = count
+			tied = false
+		} else if count == bestCount {
+			tied = true
+		}
+	}
+	if !tied && best != nil && bestCount > total/2 {
+		return best
+	}
+	return nil
+}
+
+// sumInstantCPU mirrors lib/procs.ts sumInstantCpuPercent: sum of
+// present values rounded to 2 decimals, nil when none are present.
+func sumInstantCPU(values []*float64) *float64 {
+	var sum *float64
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		if sum == nil {
+			f := *v
+			sum = &f
+		} else {
+			*sum += *v
+		}
+	}
+	if sum == nil {
+		return nil
+	}
+	rounded := math.Round(*sum*100) / 100
+	return &rounded
+}
+
+// groupDetailText mirrors lib/procs.ts groupDetail: root command plus
+// " · <containerIdShort>" and/or " (deleted exe)" suffixes.
+func groupDetailText(root ProcessRow, members []ProcessRow) string {
+	detail := root.Command
+	if cid := dominantContainerIDShort(root, members); cid != nil {
+		detail += " · " + *cid
+	}
+	if root.DeletedExe {
+		detail += " (deleted exe)"
+	}
+	return detail
 }
 
 type groupInput struct {
@@ -282,9 +376,15 @@ func groupConsumers(rows []ProcessRow, titles map[string]string, minBytesOpt *in
 		var cpu float64
 		pids := make([]int, 0, len(members))
 		memberThreads := make(map[string]bool)
+		instants := make([]*float64, 0, len(members))
+		deletedExe := false
 		for _, row := range members {
 			bytes = addSaturatingInt64(bytes, row.RSSBytes)
 			cpu += row.CPUPercent
+			instants = append(instants, row.InstantCPUPercent)
+			if row.DeletedExe {
+				deletedExe = true
+			}
 			pids = append(pids, row.PID)
 			if row.ThreadID != nil {
 				memberThreads[*row.ThreadID] = true
@@ -319,20 +419,22 @@ func groupConsumers(rows []ProcessRow, titles map[string]string, minBytesOpt *in
 			}
 		}
 		consumers = append(consumers, Consumer{
-			ID:           fmt.Sprintf("pid:%d", root.PID),
-			Label:        describeConsumer(root, len(members)),
-			Detail:       root.Command,
-			Kind:         root.Kind,
-			Bytes:        bytes,
-			ProcessCount: len(members),
-			RootPid:      root.PID,
-			ParentPid:    root.PPID,
-			Pids:         pids,
-			AgeSeconds:   root.AgeSeconds,
-			CPUPercent:   cpu,
-			ThreadID:     threadID,
-			ThreadTitle:  threadTitle,
-			Port:         port,
+			ID:                fmt.Sprintf("pid:%d", root.PID),
+			Label:             describeConsumer(root, len(members)),
+			Detail:            groupDetailText(root, members),
+			Kind:              root.Kind,
+			Bytes:             bytes,
+			ProcessCount:      len(members),
+			RootPid:           root.PID,
+			ParentPid:         root.PPID,
+			Pids:              pids,
+			AgeSeconds:        root.AgeSeconds,
+			CPUPercent:        cpu,
+			ThreadID:          threadID,
+			ThreadTitle:       threadTitle,
+			Port:              port,
+			InstantCPUPercent: sumInstantCPU(instants),
+			DeletedExe:        deletedExe,
 		})
 	}
 	sort.SliceStable(consumers, func(i, j int) bool {
@@ -396,10 +498,16 @@ func groupByThread(consumers []Consumer, titles map[string]string) []Consumer {
 		var cpu float64
 		pids := make([]int, 0)
 		age := group[0].AgeSeconds
+		instants := make([]*float64, 0, len(group))
+		deletedExe := false
 		for _, row := range group {
 			bytes = addSaturatingInt64(bytes, row.Bytes)
 			processCount += row.ProcessCount
 			cpu += row.CPUPercent
+			instants = append(instants, row.InstantCPUPercent)
+			if row.DeletedExe {
+				deletedExe = true
+			}
 			pids = append(pids, row.Pids...)
 			if row.AgeSeconds > age {
 				age = row.AgeSeconds
@@ -426,20 +534,22 @@ func groupByThread(consumers []Consumer, titles map[string]string) []Consumer {
 		tid := threadID
 		threadTitle := title
 		rows = append(rows, Consumer{
-			ID:           fmt.Sprintf("thread:%s", threadID),
-			Label:        title,
-			Detail:       strings.Join(detailParts, " · "),
-			Kind:         group[0].Kind,
-			Bytes:        bytes,
-			ProcessCount: processCount,
-			RootPid:      group[0].RootPid,
-			ParentPid:    group[0].ParentPid,
-			Pids:         pids,
-			AgeSeconds:   age,
-			CPUPercent:   cpu,
-			ThreadID:     &tid,
-			ThreadTitle:  &threadTitle,
-			Port:         port,
+			ID:                fmt.Sprintf("thread:%s", threadID),
+			Label:             title,
+			Detail:            strings.Join(detailParts, " · "),
+			Kind:              group[0].Kind,
+			Bytes:             bytes,
+			ProcessCount:      processCount,
+			RootPid:           group[0].RootPid,
+			ParentPid:         group[0].ParentPid,
+			Pids:              pids,
+			AgeSeconds:        age,
+			CPUPercent:        cpu,
+			ThreadID:          &tid,
+			ThreadTitle:       &threadTitle,
+			Port:              port,
+			InstantCPUPercent: sumInstantCPU(instants),
+			DeletedExe:        deletedExe,
 		})
 	}
 	sort.SliceStable(rows, func(i, j int) bool {

@@ -114,6 +114,20 @@ export const MIGRATIONS = [
      error TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS probe_results_monitor_at ON probe_results (monitor_id, at_ms DESC)`,
+  // Phase 4 extras: per-sample host telemetry that does not earn a column
+  // on metric_samples (iowait, cpu freq, fan, disk use). One row per
+  // accepted metric sample, same 10s throttle; swept at the 48h raw
+  // retention with no rollup, so points older than that read null extras.
+  `CREATE TABLE IF NOT EXISTS metric_extras (
+     machine_key TEXT NOT NULL,
+     at_ms INTEGER NOT NULL,
+     io_wait_percent REAL,
+     avg_freq_mhz REAL,
+     fan_rpm REAL,
+     disk_root_use_percent REAL,
+     disk_storage_use_percent REAL,
+     PRIMARY KEY (machine_key, at_ms)
+   )`,
 ];
 
 /** Six hours at a ten-second sample. Enough to see a build tip the machine over. */
@@ -242,10 +256,25 @@ export interface MonitorUptimeResult {
   points: MonitorStripPoint[];
 }
 
+function extrasNumOrNull(value: number | null | undefined): number | null {
+  return value !== null && value !== undefined && Number.isFinite(value) ? value : null;
+}
+
+/** Disk use percent for one path from a sample's disks list, or null. */
+export function diskUsePercentForPath(
+  disks: MemorySample["disks"] | undefined,
+  path: string,
+): number | null {
+  if (disks === null || disks === undefined) return null;
+  const entry = disks.find((disk) => disk.path === path);
+  return entry === undefined ? null : extrasNumOrNull(entry.usePercent);
+}
+
 export class Store {
   private readonly insertSample: Statement;
   private readonly insertEvent: Statement;
   private readonly insertMetric: Statement;
+  private readonly insertExtras: Statement;
   /** Last accepted metric sample time per machine, keyed on sample.atMs (never wall clock). */
   private readonly lastMetricAtMs = new Map<string, number>();
 
@@ -266,6 +295,12 @@ export class Store {
          (machine_key, at_ms, cpu_used_percent, load1, mem_used_percent, headroom_bytes,
           swap_used_bytes, compressed_bytes, cpu_celsius, gpu_celsius, gpu_busy_percent, vcn_busy_percent)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.insertExtras = db.prepare(
+      `INSERT OR REPLACE INTO metric_extras
+         (machine_key, at_ms, io_wait_percent, avg_freq_mhz, fan_rpm,
+          disk_root_use_percent, disk_storage_use_percent)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -345,6 +380,17 @@ export class Store {
       sample.temp?.gpuBusyPercent ?? null,
       sample.temp?.vcnBusyPercent ?? null,
     );
+    // Phase 4: one extras row per accepted metric sample (the throttle
+    // above gates both writes). Nulls are kept as nulls, never invented.
+    this.insertExtras.run(
+      key,
+      sample.atMs,
+      extrasNumOrNull(sample.cpu?.ioWaitPercent),
+      extrasNumOrNull(sample.cpu?.avgFreqMHz),
+      extrasNumOrNull(sample.temp?.fanRpm),
+      diskUsePercentForPath(sample.disks, "/"),
+      diskUsePercentForPath(sample.disks, "/mnt/storage"),
+    );
     this.lastMetricAtMs.set(key, sample.atMs);
     this.pruneIfDue(sample.atMs);
   }
@@ -387,6 +433,11 @@ export class Store {
     this.db
       .prepare(`DELETE FROM probe_results WHERE at_ms < ?`)
       .run(nowMs - PROBE_RETENTION_MS);
+    // Phase 4 extras retire at the raw retention (48h) with no rollup:
+    // metricsHistory points older than that therefore read null extras.
+    this.db
+      .prepare(`DELETE FROM metric_extras WHERE at_ms < ?`)
+      .run(nowMs - METRIC_RAW_RETENTION_MS);
   }
 
   /**
@@ -430,19 +481,25 @@ export class Store {
       const widthMs = Math.max(1, Math.ceil(range / target));
       const rows = this.db
         .prepare(
-          `SELECT CAST(at_ms / ? AS INTEGER) * ? AS bucket_ms,
-                  AVG(cpu_used_percent) AS cpu_used_percent,
-                  AVG(load1) AS load1,
-                  AVG(mem_used_percent) AS mem_used_percent,
-                  MIN(headroom_bytes) AS headroom_bytes,
-                  MAX(swap_used_bytes) AS swap_used_bytes,
-                  AVG(compressed_bytes) AS compressed_bytes,
-                  MAX(cpu_celsius) AS cpu_celsius,
-                  MAX(gpu_celsius) AS gpu_celsius,
-                  MAX(gpu_busy_percent) AS gpu_busy_percent,
-                  MAX(vcn_busy_percent) AS vcn_busy_percent
-           FROM metric_samples
-           WHERE machine_key = ? AND at_ms >= ? AND at_ms <= ?
+          `SELECT CAST(s.at_ms / ? AS INTEGER) * ? AS bucket_ms,
+                  AVG(s.cpu_used_percent) AS cpu_used_percent,
+                  AVG(s.load1) AS load1,
+                  AVG(s.mem_used_percent) AS mem_used_percent,
+                  MIN(s.headroom_bytes) AS headroom_bytes,
+                  MAX(s.swap_used_bytes) AS swap_used_bytes,
+                  AVG(s.compressed_bytes) AS compressed_bytes,
+                  MAX(s.cpu_celsius) AS cpu_celsius,
+                  MAX(s.gpu_celsius) AS gpu_celsius,
+                  MAX(s.gpu_busy_percent) AS gpu_busy_percent,
+                  MAX(s.vcn_busy_percent) AS vcn_busy_percent,
+                  AVG(e.io_wait_percent) AS io_wait_percent,
+                  AVG(e.avg_freq_mhz) AS avg_freq_mhz,
+                  AVG(e.fan_rpm) AS fan_rpm,
+                  AVG(e.disk_root_use_percent) AS disk_root_use_percent,
+                  AVG(e.disk_storage_use_percent) AS disk_storage_use_percent
+           FROM metric_samples s
+           LEFT JOIN metric_extras e ON e.machine_key = s.machine_key AND e.at_ms = s.at_ms
+           WHERE s.machine_key = ? AND s.at_ms >= ? AND s.at_ms <= ?
            GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
         )
         .all(widthMs, widthMs, key, startMs, nowMs) as Array<Record<string, number | null>>;
@@ -459,6 +516,11 @@ export class Store {
           gpuCelsius: row.gpu_celsius,
           gpuBusyPercent: row.gpu_busy_percent,
           vcnBusyPercent: row.vcn_busy_percent,
+          ioWaitPercent: row.io_wait_percent,
+          avgFreqMHz: row.avg_freq_mhz,
+          fanRpm: row.fan_rpm,
+          diskRootUsePercent: row.disk_root_use_percent,
+          diskStorageUsePercent: row.disk_storage_use_percent,
         })),
         resolutionMs: widthMs,
         source: "raw",
@@ -507,19 +569,25 @@ export class Store {
 
     const rawRows = this.db
       .prepare(
-        `SELECT ? + CAST((at_ms - ?) / ? AS INTEGER) * ? AS bucket_ms,
-                AVG(cpu_used_percent) AS cpu_used_percent,
-                AVG(load1) AS load1,
-                AVG(mem_used_percent) AS mem_used_percent,
-                MIN(headroom_bytes) AS headroom_bytes,
-                MAX(swap_used_bytes) AS swap_used_bytes,
-                AVG(compressed_bytes) AS compressed_bytes,
-                MAX(cpu_celsius) AS cpu_celsius,
-                MAX(gpu_celsius) AS gpu_celsius,
-                MAX(gpu_busy_percent) AS gpu_busy_percent,
-                MAX(vcn_busy_percent) AS vcn_busy_percent
-         FROM metric_samples
-         WHERE machine_key = ? AND at_ms >= ? AND at_ms <= ?
+        `SELECT ? + CAST((s.at_ms - ?) / ? AS INTEGER) * ? AS bucket_ms,
+                AVG(s.cpu_used_percent) AS cpu_used_percent,
+                AVG(s.load1) AS load1,
+                AVG(s.mem_used_percent) AS mem_used_percent,
+                MIN(s.headroom_bytes) AS headroom_bytes,
+                MAX(s.swap_used_bytes) AS swap_used_bytes,
+                AVG(s.compressed_bytes) AS compressed_bytes,
+                MAX(s.cpu_celsius) AS cpu_celsius,
+                MAX(s.gpu_celsius) AS gpu_celsius,
+                MAX(s.gpu_busy_percent) AS gpu_busy_percent,
+                MAX(s.vcn_busy_percent) AS vcn_busy_percent,
+                AVG(e.io_wait_percent) AS io_wait_percent,
+                AVG(e.avg_freq_mhz) AS avg_freq_mhz,
+                AVG(e.fan_rpm) AS fan_rpm,
+                AVG(e.disk_root_use_percent) AS disk_root_use_percent,
+                AVG(e.disk_storage_use_percent) AS disk_storage_use_percent
+         FROM metric_samples s
+         LEFT JOIN metric_extras e ON e.machine_key = s.machine_key AND e.at_ms = s.at_ms
+         WHERE s.machine_key = ? AND s.at_ms >= ? AND s.at_ms <= ?
          GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
       )
       .all(
@@ -546,6 +614,12 @@ export class Store {
           gpuCelsius: row.gpu_celsius,
           gpuBusyPercent: row.gpu_busy_percent,
           vcnBusyPercent: row.vcn_busy_percent,
+          // Extras are not rolled up (Phase 4): rollup points read null.
+          ioWaitPercent: null,
+          avgFreqMHz: null,
+          fanRpm: null,
+          diskRootUsePercent: null,
+          diskStorageUsePercent: null,
         })),
         ...rawRows.map((row) => ({
           atMs: row.bucket_ms ?? 0,
@@ -559,6 +633,11 @@ export class Store {
           gpuCelsius: row.gpu_celsius,
           gpuBusyPercent: row.gpu_busy_percent,
           vcnBusyPercent: row.vcn_busy_percent,
+          ioWaitPercent: row.io_wait_percent,
+          avgFreqMHz: row.avg_freq_mhz,
+          fanRpm: row.fan_rpm,
+          diskRootUsePercent: row.disk_root_use_percent,
+          diskStorageUsePercent: row.disk_storage_use_percent,
         })),
       ],
       resolutionMs: rollupWidthMs,
@@ -819,10 +898,17 @@ export class Store {
     const key = normalizeMachineKey(machineKey);
     const row = this.db
       .prepare(
-        `SELECT at_ms, cpu_used_percent, load1, mem_used_percent, headroom_bytes,
-                swap_used_bytes, compressed_bytes, cpu_celsius, gpu_celsius,
-                gpu_busy_percent, vcn_busy_percent
-         FROM metric_samples WHERE machine_key = ? ORDER BY at_ms DESC LIMIT 1`,
+        `SELECT s.at_ms AS at_ms, s.cpu_used_percent AS cpu_used_percent, s.load1 AS load1,
+                s.mem_used_percent AS mem_used_percent, s.headroom_bytes AS headroom_bytes,
+                s.swap_used_bytes AS swap_used_bytes, s.compressed_bytes AS compressed_bytes,
+                s.cpu_celsius AS cpu_celsius, s.gpu_celsius AS gpu_celsius,
+                s.gpu_busy_percent AS gpu_busy_percent, s.vcn_busy_percent AS vcn_busy_percent,
+                e.io_wait_percent AS io_wait_percent, e.avg_freq_mhz AS avg_freq_mhz,
+                e.fan_rpm AS fan_rpm, e.disk_root_use_percent AS disk_root_use_percent,
+                e.disk_storage_use_percent AS disk_storage_use_percent
+         FROM metric_samples s
+         LEFT JOIN metric_extras e ON e.machine_key = s.machine_key AND e.at_ms = s.at_ms
+         WHERE s.machine_key = ? ORDER BY s.at_ms DESC LIMIT 1`,
       )
       .get(key) as
       | {
@@ -837,6 +923,11 @@ export class Store {
           gpu_celsius: number | null;
           gpu_busy_percent: number | null;
           vcn_busy_percent: number | null;
+          io_wait_percent: number | null;
+          avg_freq_mhz: number | null;
+          fan_rpm: number | null;
+          disk_root_use_percent: number | null;
+          disk_storage_use_percent: number | null;
         }
       | undefined;
     if (row === undefined) return null;
@@ -852,6 +943,11 @@ export class Store {
       gpuCelsius: row.gpu_celsius,
       gpuBusyPercent: row.gpu_busy_percent,
       vcnBusyPercent: row.vcn_busy_percent,
+      ioWaitPercent: row.io_wait_percent,
+      avgFreqMHz: row.avg_freq_mhz,
+      fanRpm: row.fan_rpm,
+      diskRootUsePercent: row.disk_root_use_percent,
+      diskStorageUsePercent: row.disk_storage_use_percent,
     };
   }
 

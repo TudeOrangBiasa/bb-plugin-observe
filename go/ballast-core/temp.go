@@ -30,6 +30,9 @@ type TempSample struct {
 	CpuSpeedLimitPercent *float64 `json:"cpuSpeedLimitPercent,omitempty"`
 	GpuBusyPercent       *float64 `json:"gpuBusyPercent,omitempty"`
 	VcnBusyPercent       *float64 `json:"vcnBusyPercent,omitempty"`
+	// Phase 4: first hwmon fan*_input RPM (integer-valued), omitempty
+	// like the busy fields so fanless hosts keep their previous shape.
+	FanRpm *float64 `json:"fanRpm,omitempty"`
 }
 
 func noTemp() TempSample {
@@ -44,6 +47,20 @@ type hwmonSensor struct {
 type hwmonDevice struct {
 	name    string
 	sensors []hwmonSensor
+	// Phase 4: fan RPM readings (fan1_input, fan2_input, ... in index order).
+	fans []int64
+}
+
+// selectFanRpm returns the first fan reading in device order (the first
+// fan index of the first device that reported one), or nil. Pure.
+func selectFanRpm(devices []hwmonDevice) *float64 {
+	for _, dev := range devices {
+		if len(dev.fans) > 0 {
+			v := float64(dev.fans[0])
+			return &v
+		}
+	}
+	return nil
 }
 
 var pkgCoreLabelRe = regexp.MustCompile(`(?i)package|core|tctl`)
@@ -93,7 +110,7 @@ func selectHwmonTemp(devices []hwmonDevice) TempSample {
 			}
 		}
 	}
-	return TempSample{CpuCelsius: cpu, GpuCelsius: gpu, Source: cpuSource}
+	return TempSample{CpuCelsius: cpu, GpuCelsius: gpu, Source: cpuSource, FanRpm: selectFanRpm(devices)}
 }
 
 // readHwmonTemp reads every hwmon* device under root. Any read failure
@@ -135,6 +152,17 @@ func readHwmonTemp(root string) TempSample {
 				label = strings.TrimSpace(string(lb))
 			}
 			dev.sensors = append(dev.sensors, hwmonSensor{label: label, milli: milli})
+		}
+		for i := 1; i <= 16; i++ {
+			raw, err := os.ReadFile(filepath.Join(dir, "fan"+strconv.Itoa(i)+"_input"))
+			if err != nil {
+				continue
+			}
+			rpm, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+			if err != nil || rpm < 0 {
+				continue
+			}
+			dev.fans = append(dev.fans, rpm)
 		}
 		devices = append(devices, dev)
 	}

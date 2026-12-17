@@ -25,8 +25,11 @@ package main
 import (
 	"context"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +61,12 @@ type CpuSample struct {
 	Load15        *float64     `json:"load15"`
 	Cores         *int         `json:"cores"`
 	Counters      *CpuCounters `json:"counters"`
+	// Phase 4: iowait share of the same counter-delta window (null when
+	// that window is not computable, exactly like the other percents).
+	IoWaitPercent *float64 `json:"ioWaitPercent"`
+	// Phase 4: mean scaling_cur_freq across online CPUs in MHz (Linux
+	// sample assembly sets it in main.go; null on darwin/no source).
+	AvgFreqMHz *float64 `json:"avgFreqMHz"`
 }
 
 func round1(v float64) float64 { return math.Round(v*10) / 10 }
@@ -143,11 +152,37 @@ func linuxCpuPercents(cur, prev *CpuCounters, elapsedMs int64) (used, user, syst
 	return floatPtr(100 * (userD + systemD) / t), floatPtr(100 * userD / t), floatPtr(100 * systemD / t), floatPtr(100 * idleD / t)
 }
 
+// linuxIoWaitPercent is the Phase 4 iowait share of the same delta
+// window linuxCpuPercents uses: 100*iowaitDelta/totalDelta, null under
+// the same guards (no prev, no elapsed, backwards counter, zero total).
+func linuxIoWaitPercent(cur, prev *CpuCounters, elapsedMs int64) *float64 {
+	if cur == nil || prev == nil || elapsedMs <= 0 {
+		return nil
+	}
+	cs, ps := countersSlice(cur), countersSlice(prev)
+	var total int64
+	var iowaitDelta int64
+	for i := range cs {
+		d := cs[i] - ps[i]
+		if d < 0 {
+			return nil
+		}
+		total += d
+		if i == 4 {
+			iowaitDelta = d
+		}
+	}
+	if total <= 0 {
+		return nil
+	}
+	return floatPtr(100 * float64(iowaitDelta) / float64(total))
+}
+
 // buildLinuxCpu assembles the cpu field for a Linux sample. load may be
 // nil (unreadable /proc/loadavg); its values mirror into load1/5/15.
 func buildLinuxCpu(cur, prev *CpuCounters, elapsedMs int64, load *LoadAvg, cores int) *CpuSample {
 	used, user, system, idle := linuxCpuPercents(cur, prev, elapsedMs)
-	out := &CpuSample{UsedPercent: used, UserPercent: user, SystemPercent: system, IdlePercent: idle, Counters: cur}
+	out := &CpuSample{UsedPercent: used, UserPercent: user, SystemPercent: system, IdlePercent: idle, Counters: cur, IoWaitPercent: linuxIoWaitPercent(cur, prev, elapsedMs)}
 	if cores > 0 {
 		c := cores
 		out.Cores = &c
@@ -223,6 +258,80 @@ func buildDarwinCpu(topText, loadavgText, coresText string) *CpuSample {
 	}
 	out.Cores = parseLogicalCpuText(coresText)
 	return out
+}
+
+// --- Phase 4: average CPU frequency ---
+
+// parseScalingCurFreqMHz converts one scaling_cur_freq file body
+// (kHz) to MHz. Pure.
+func parseScalingCurFreqMHz(text string) (float64, bool) {
+	khz, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || khz <= 0 {
+		return 0, false
+	}
+	return khz / 1000, true
+}
+
+// parseCpuinfoMHzMHz extracts every "cpu MHz" value from /proc/cpuinfo
+// text (already MHz). Pure.
+func parseCpuinfoMHzMHz(text string) []float64 {
+	var out []float64
+	for _, line := range strings.Split(text, "\n") {
+		if idx := strings.Index(line, ":"); idx >= 0 && strings.TrimSpace(line[:idx]) == "cpu MHz" {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(line[idx+1:]), 64); err == nil && v > 0 {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+// averageFreqMHz is the rounded mean of positive MHz values, or nil.
+func averageFreqMHz(values []float64) *float64 {
+	var sum float64
+	n := 0
+	for _, v := range values {
+		if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			sum += v
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	return floatPtr(sum / float64(n))
+}
+
+// readAvgFreqMHz averages scaling_cur_freq (kHz) across cpu* dirs under
+// sysCpuRoot (e.g. /sys/devices/system/cpu). Falls back to cpuinfo
+// "cpu MHz" values when no cpufreq reading exists. Nil otherwise.
+func readAvgFreqMHz(sysCpuRoot, cpuinfoPath string) *float64 {
+	if entries, err := os.ReadDir(sysCpuRoot); err == nil {
+		names := []string{}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "cpu") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		var values []float64
+		for _, name := range names {
+			raw, err := os.ReadFile(filepath.Join(sysCpuRoot, name, "cpufreq", "scaling_cur_freq"))
+			if err != nil {
+				continue
+			}
+			if mhz, ok := parseScalingCurFreqMHz(string(raw)); ok {
+				values = append(values, mhz)
+			}
+		}
+		if avg := averageFreqMHz(values); avg != nil {
+			return avg
+		}
+	}
+	if data, err := os.ReadFile(cpuinfoPath); err == nil {
+		return averageFreqMHz(parseCpuinfoMHzMHz(string(data)))
+	}
+	return nil
 }
 
 // execDarwinTool runs a darwin system tool with a timeout, returning ""

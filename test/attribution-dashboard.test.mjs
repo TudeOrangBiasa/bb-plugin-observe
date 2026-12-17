@@ -105,7 +105,7 @@ test("hwmon selection prefers k10temp Tctl over coretemp package, and finds amdg
   ]);
   assert.deepEqual(temp, {
     cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl",
-    gpuBusyPercent: null, vcnBusyPercent: null,
+    gpuBusyPercent: null, vcnBusyPercent: null, fanRpm: null,
   });
 });
 
@@ -114,18 +114,18 @@ test("hwmon selection falls back to coretemp package label, and nulls when no se
     parseHwmonSensors([{ name: "coretemp", sensors: [{ label: "Core 0", milliCelsius: 48000 }] }]),
     {
       cpuCelsius: 48, gpuCelsius: null, source: "coretemp Core 0",
-      gpuBusyPercent: null, vcnBusyPercent: null,
+      gpuBusyPercent: null, vcnBusyPercent: null, fanRpm: null,
     },
   );
   assert.deepEqual(parseHwmonSensors([]), {
     cpuCelsius: null, gpuCelsius: null, source: null,
-    gpuBusyPercent: null, vcnBusyPercent: null,
+    gpuBusyPercent: null, vcnBusyPercent: null, fanRpm: null,
   });
   assert.deepEqual(
     parseHwmonSensors([{ name: "nvme", sensors: [{ label: "Composite", milliCelsius: 31000 }] }]),
     {
       cpuCelsius: null, gpuCelsius: null, source: null,
-      gpuBusyPercent: null, vcnBusyPercent: null,
+      gpuBusyPercent: null, vcnBusyPercent: null, fanRpm: null,
     },
   );
 });
@@ -142,14 +142,14 @@ test("readHwmonTemp reads a fixture hwmon tree and degrades on a missing root", 
     gpuCelsius: null,
     source: "k10temp Tctl",
     gpuBusyPercent: null,
-    vcnBusyPercent: null,
+    vcnBusyPercent: null, fanRpm: null,
   });
   assert.deepEqual(await readHwmonTemp(join(root, "nope")), {
     cpuCelsius: null,
     gpuCelsius: null,
     source: null,
     gpuBusyPercent: null,
-    vcnBusyPercent: null,
+    vcnBusyPercent: null, fanRpm: null,
   });
 });
 
@@ -163,7 +163,7 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
       thermalPressure: "nominal",
       cpuSpeedLimitPercent: 100,
       gpuBusyPercent: null,
-      vcnBusyPercent: null,
+      vcnBusyPercent: null, fanRpm: null,
     },
   );
   // Healthy Mac that never recorded a warning prints only Note lines:
@@ -181,7 +181,7 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
       thermalPressure: "nominal",
       cpuSpeedLimitPercent: null,
       gpuBusyPercent: null,
-      vcnBusyPercent: null,
+      vcnBusyPercent: null, fanRpm: null,
     },
   );
   assert.deepEqual(parsePmsetTherm("Thermal Pressure: fair\nCPU_Speed_Limit: 85\n"), {
@@ -191,7 +191,7 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
     thermalPressure: "fair",
     cpuSpeedLimitPercent: 85,
     gpuBusyPercent: null,
-    vcnBusyPercent: null,
+    vcnBusyPercent: null, fanRpm: null,
   });
   assert.deepEqual(parsePmsetTherm("something else entirely"), {
     cpuCelsius: null,
@@ -200,7 +200,7 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
     thermalPressure: null,
     cpuSpeedLimitPercent: null,
     gpuBusyPercent: null,
-    vcnBusyPercent: null,
+    vcnBusyPercent: null, fanRpm: null,
   });
 });
 
@@ -232,7 +232,7 @@ test("temp rides the memory sample schema optionally (old payloads still validat
   assert.equal(
     tempSampleSchema.safeParse({
       cpuCelsius: null, gpuCelsius: null, source: null,
-      gpuBusyPercent: null, vcnBusyPercent: null,
+      gpuBusyPercent: null, vcnBusyPercent: null, fanRpm: null,
     }).success,
     true,
   );

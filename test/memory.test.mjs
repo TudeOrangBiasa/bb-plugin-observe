@@ -102,11 +102,11 @@ cpu0 550 75 300 4300 125 37 37 75 0 0
   // Deltas: user 100 + nice 50 = 150; system 100 + irq/softirq/steal 100 = 200;
   // idle 600 + iowait 50 = 650; total 1000.
   assert.deepEqual(cpuPercentsFromCounters(current, previous, 1000), {
-    usedPercent: 35.0, userPercent: 15.0, systemPercent: 20.0, idlePercent: 65.0,
+    usedPercent: 35.0, userPercent: 15.0, systemPercent: 20.0, idlePercent: 65.0, ioWaitPercent: 5.0,
   });
   // No previous counters: nulls, same rule as the Go delta path.
   assert.deepEqual(cpuPercentsFromCounters(current, null, 1000), {
-    usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null,
+    usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null, ioWaitPercent: null,
   });
   assert.deepEqual(cpuPercentsFromCounters(current, undefined, 1000).usedPercent, null);
   assert.deepEqual(cpuPercentsFromCounters(current, previous, 0).usedPercent, null);
@@ -125,10 +125,10 @@ CPU usage: 12.34% user, 29.66% sys, 58.01% idle
 PhysMem: 8200M used
 `;
   assert.deepEqual(parseTopCpu(text), {
-    usedPercent: 42.0, userPercent: 12.3, systemPercent: 29.7, idlePercent: 58.0,
+    usedPercent: 42.0, userPercent: 12.3, systemPercent: 29.7, idlePercent: 58.0, ioWaitPercent: null,
   });
   assert.deepEqual(parseTopCpu("CPU usage: 10.00% user, 10.00% sys, 80.00% idle\n"), {
-    usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null,
+    usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null, ioWaitPercent: null,
   });
   assert.deepEqual(parseVmLoadavg("{ 1.23 4.56 7.89 }"), { load1: 1.23, load5: 4.56, load15: 7.89 });
   assert.deepEqual(parseVmLoadavg(""), { load1: null, load5: null, load15: null });

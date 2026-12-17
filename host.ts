@@ -161,6 +161,10 @@ function parseGoJsonObject(args0: string, stdout: string): Record<string, unknow
 
 const KIND_SET: ReadonlySet<string> = new Set(PROCESS_KINDS);
 
+function nullableRowNum(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 /** Go classify rows -> panel ProcessRow shape (gocore.goRowsToProcessRows twin). */
 function goRowsToProcessRows(processes: unknown[]): ProcessRow[] {
   const rows: ProcessRow[] = [];
@@ -190,6 +194,9 @@ function goRowsToProcessRows(processes: unknown[]): ProcessRow[] {
       kind,
       threadId: typeof row.threadId === "string" ? row.threadId : null,
       port: typeof row.port === "number" && Number.isFinite(row.port) ? row.port : null,
+      instantCpuPercent: nullableRowNum(row.instantCpuPercent),
+      deletedExe: row.deletedExe === true,
+      containerIdShort: typeof row.containerIdShort === "string" ? row.containerIdShort : null,
     });
   }
   return rows;
@@ -243,6 +250,8 @@ function mapGoCpu(raw: unknown): HostSampleOutput["cpu"] {
     load15: nullableNum(cpu.load15),
     cores: nullableNum(cpu.cores),
     counters,
+    ioWaitPercent: nullableNum(cpu.ioWaitPercent),
+    avgFreqMHz: nullableNum(cpu.avgFreqMHz),
   };
 }
 
@@ -266,6 +275,7 @@ function mapGoTemp(raw: unknown): HostSampleOutput["temp"] {
     cpuSpeedLimitPercent: nullableNum(temp.cpuSpeedLimitPercent),
     gpuBusyPercent: busyNum(temp.gpuBusyPercent),
     vcnBusyPercent: busyNum(temp.vcnBusyPercent),
+    fanRpm: nullableNum(temp.fanRpm),
   };
 }
 
@@ -380,8 +390,11 @@ async function sampleViaTs(
       : null;
   const { sample, cursor } = await sampleMemory(previous);
   const pressure = evaluatePressure(sample, input.thresholds);
+  // Phase 4: the host-contract sample has no disks field (darwin hosts
+  // never statfs); drop it so the strict output shape stays exact.
+  const { disks: _disks, ...hostSample } = sample;
   return {
-    ...sample,
+    ...hostSample,
     level: pressure.level,
     reason: pressure.reason,
     signals: pressure.signals,

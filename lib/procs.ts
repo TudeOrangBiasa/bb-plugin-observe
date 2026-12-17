@@ -278,6 +278,9 @@ export async function readProcesses(): Promise<ProcessRow[]> {
       kind: classify(command, name),
       threadId: parseThreadId(command),
       port: parsePort(command),
+      // ps pcpu is a lifetime average here too, so no instant sample
+      // exists on the TS/ps path (Phase 4): null, never the lifetime value.
+      instantCpuPercent: null,
     });
   }
   return rows;
@@ -292,6 +295,68 @@ export async function readProcesses(): Promise<ProcessRow[]> {
  * thing you would actually decide to stop, and its byte total is the whole
  * tree's.
  */
+/** True for the runc shim that fronts every docker container on Linux. */
+export function isShimCommand(command: string, name: string): boolean {
+  return name === "containerd-shim-runc-v2" || command.includes("containerd-shim-runc-v2");
+}
+
+/**
+ * The container id a group should be captioned with (Phase 4): the shim
+ * root's own id when the root is a containerd-shim, else the sole
+ * distinct member id, else a strict-majority id, else null. Go twin:
+ * dominantContainerID in go/ballast-core/group.go.
+ */
+export function dominantContainerIdShort(root: ProcessRow, members: readonly ProcessRow[]): string | null {
+  if (root.containerIdShort != null && isShimCommand(root.command, root.name)) {
+    return root.containerIdShort;
+  }
+  const counts = new Map<string, number>();
+  for (const member of members) {
+    if (member.containerIdShort != null) counts.set(member.containerIdShort, (counts.get(member.containerIdShort) ?? 0) + 1);
+  }
+  if (counts.size === 1) return [...counts.keys()][0];
+  if (counts.size === 0) return null;
+  let total = 0;
+  for (const count of counts.values()) total += count;
+  let best: string | null = null;
+  let bestCount = 0;
+  let tied = false;
+  for (const [id, count] of counts) {
+    if (count > bestCount) {
+      best = id;
+      bestCount = count;
+      tied = false;
+    } else if (count === bestCount) {
+      tied = true;
+    }
+  }
+  return !tied && best !== null && bestCount > total / 2 ? best : null;
+}
+
+/** Sum of present member instants (Phase 4), rounded to 2 decimals; null when no member has instant data. */
+export function sumInstantCpuPercent(values: ReadonlyArray<number | null | undefined>): number | null {
+  let sum: number | null = null;
+  for (const value of values) {
+    if (value !== null && value !== undefined && Number.isFinite(value)) {
+      sum = (sum ?? 0) + value;
+    }
+  }
+  return sum === null ? null : Math.round(sum * 100) / 100;
+}
+
+/**
+ * Group detail with Phase 4 suffixes: ` · <containerIdShort>` when the
+ * group resolves to one container, and ` (deleted exe)` when the root's
+ * executable was deleted while running. Twins the Go group.go path.
+ */
+export function groupDetail(root: ProcessRow, members: readonly ProcessRow[]): string {
+  let detail = root.command;
+  const containerId = dominantContainerIdShort(root, members);
+  if (containerId !== null) detail += ` · ${containerId}`;
+  if (root.deletedExe === true) detail += " (deleted exe)";
+  return detail;
+}
+
 export function groupConsumers(
   rows: ProcessRow[],
   threadTitles: Map<string, string>,
@@ -362,7 +427,7 @@ export function groupConsumers(
     consumers.push({
       id: `pid:${root.pid}`,
       label: describe(root, members.length),
-      detail: root.command,
+      detail: groupDetail(root, members),
       kind: root.kind,
       bytes,
       processCount: members.length,
@@ -374,6 +439,8 @@ export function groupConsumers(
       threadId,
       threadTitle: threadId === null ? null : (threadTitles.get(threadId) ?? null),
       port,
+      instantCpuPercent: sumInstantCpuPercent(members.map((row) => row.instantCpuPercent)),
+      deletedExe: members.some((row) => row.deletedExe === true),
     });
   }
   consumers.sort((a, b) => b.bytes - a.bytes);
@@ -435,6 +502,8 @@ export function groupByThread(
       threadId,
       threadTitle: title,
       port: group.find((row) => row.port !== null)?.port ?? null,
+      instantCpuPercent: sumInstantCpuPercent(group.map((row) => row.instantCpuPercent)),
+      deletedExe: group.some((row) => row.deletedExe === true),
     });
   }
   rows.sort((a, b) => b.bytes - a.bytes);

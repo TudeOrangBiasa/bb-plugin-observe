@@ -80,6 +80,8 @@ export interface GoSampleOutput {
   cpu?: CpuSample;
   /** Additive temp field; absent when an older binary answers. */
   temp?: TempSample;
+  /** Phase 4: statfs disks (Go Linux core); absent on older binaries/darwin. */
+  disks?: MemorySample["disks"];
   loadavg?: { load1: number; load5: number; load15: number } | null;
 }
 
@@ -95,6 +97,10 @@ export interface GoProcessRow {
   kind: string;
   threadId: string | null;
   port: number | null;
+  /** Phase 4: null/absent on ps/darwin paths and older binaries. */
+  instantCpuPercent?: number | null;
+  deletedExe?: boolean;
+  containerIdShort?: string | null;
 }
 
 export interface GoClassifyOutput {
@@ -466,6 +472,7 @@ export function goSampleToMemorySample(out: GoSampleOutput): MemorySample {
     kernelPressure: out.kernelPressure ?? null,
     ...(out.cpu !== undefined && out.cpu !== null ? { cpu: out.cpu } : {}),
     ...(out.temp !== undefined && out.temp !== null ? { temp: out.temp } : {}),
+    ...(out.disks !== undefined && out.disks !== null ? { disks: out.disks } : {}),
   };
 }
 
@@ -503,6 +510,12 @@ function goRowsToProcessRows(processes: GoProcessRow[]): ProcessRow[] {
       kind: KIND_SET.has(row.kind) ? (row.kind as ProcessRow["kind"]) : "other",
       threadId: typeof row.threadId === "string" ? row.threadId : null,
       port: typeof row.port === "number" && Number.isFinite(row.port) ? row.port : null,
+      instantCpuPercent:
+        typeof row.instantCpuPercent === "number" && Number.isFinite(row.instantCpuPercent)
+          ? row.instantCpuPercent
+          : null,
+      deletedExe: row.deletedExe === true,
+      containerIdShort: typeof row.containerIdShort === "string" ? row.containerIdShort : null,
     });
   }
   return rows;

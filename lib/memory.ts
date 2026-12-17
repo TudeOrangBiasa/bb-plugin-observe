@@ -114,13 +114,17 @@ function round1(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
-type CpuPercents = Pick<CpuSample, "usedPercent" | "userPercent" | "systemPercent" | "idlePercent">;
+type CpuPercents = Pick<
+  CpuSample,
+  "usedPercent" | "userPercent" | "systemPercent" | "idlePercent" | "ioWaitPercent"
+>;
 
 const NULL_CPU_PERCENTS: CpuPercents = {
   usedPercent: null,
   userPercent: null,
   systemPercent: null,
   idlePercent: null,
+  ioWaitPercent: null,
 };
 
 /** First aggregate `cpu` line of /proc/stat text (the `cpuN` lines are per-core). */
@@ -168,6 +172,8 @@ export function cpuPercentsFromCounters(
     userPercent: pct(userDelta),
     systemPercent: pct(systemDelta),
     idlePercent: pct(idleDelta),
+    // Phase 4: iowait share of the same delta window (Go twin cpu.go).
+    ioWaitPercent: pct(deltas.get("iowait") ?? 0),
   };
 }
 
@@ -185,6 +191,7 @@ export function parseTopCpu(text: string): CpuPercents {
     userPercent: round1(user),
     systemPercent: round1(system),
     idlePercent: round1(idle),
+    ioWaitPercent: null,
   };
 }
 
@@ -232,6 +239,8 @@ const NO_TEMP: TempSample = {
   source: null,
   gpuBusyPercent: null,
   vcnBusyPercent: null,
+  // Phase 4: the TS fallback does not read fan*_input; the Go core owns fanRpm.
+  fanRpm: null,
 };
 
 /** Pure hwmon selection over already-read devices, in device order. */
@@ -273,6 +282,7 @@ export function parseHwmonSensors(devices: readonly HwmonDevice[]): TempSample {
     // gpuBusyPercent/vcnBusyPercent. Explicit nulls keep shapes uniform.
     gpuBusyPercent: null,
     vcnBusyPercent: null,
+    fanRpm: null,
   };
 }
 
@@ -333,6 +343,7 @@ export function parsePmsetTherm(text: string): TempSample {
     cpuSpeedLimitPercent: Number.isFinite(speed) ? speed : null,
     gpuBusyPercent: null,
     vcnBusyPercent: null,
+    fanRpm: null,
   };
 }
 
@@ -431,8 +442,12 @@ export async function sampleDarwin(previous: RateCursor | null): Promise<SampleR
         ...parseVmLoadavg(loadavgLine ?? ""),
         cores: Number.isFinite(coresValue) && coresValue > 0 ? coresValue : null,
         counters: null,
+        // Phase 4: darwin has no cpufreq source here; the Go core owns avgFreqMHz.
+        avgFreqMHz: null,
       },
       temp: parsePmsetTherm(pmsetText),
+      // Phase 4: the TS fallback does not statfs; the Go Linux core owns disks.
+      disks: null,
     },
   };
 }
@@ -513,8 +528,11 @@ async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
         ...parseLoadavgText(loadavgText),
         cores: cpus().length,
         counters: cpuCounters,
+        // Phase 4: the TS fallback does not read cpufreq; the Go core owns avgFreqMHz.
+        avgFreqMHz: null,
       },
       temp,
+      disks: null,
     },
   };
 }

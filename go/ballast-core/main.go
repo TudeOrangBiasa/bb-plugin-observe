@@ -101,6 +101,8 @@ func runSample(args []string) error {
 	// `sysctl -n vm.loadavg` / `sysctl -n hw.logicalcpu` output.
 	pmsetFile := fs.String("pmset-file", "", "darwin `pmset -g therm` text file (temp/thermal)")
 	hwmonRoot := fs.String("hwmon-root", "/sys/class/hwmon", "hwmon root for linux temperature sensors")
+	sysCpuRoot := fs.String("sys-cpu-root", "/sys/devices/system/cpu", "sys cpu root for linux avg freq (cpufreq)")
+	cpuinfoPath := fs.String("cpuinfo", "/proc/cpuinfo", "cpuinfo path for linux avg freq fallback")
 	drmRoot := fs.String("drm-root", defaultDrmRoot, "drm root for linux gpu/vcn busy percents")
 	topFile := fs.String("top-file", "", "darwin `top -l 2 -s 1 -n 0` text file (cpu percents)")
 	darwinLoadavgFile := fs.String("darwin-loadavg-file", "", "darwin vm.loadavg text file: \"{ 1.23 4.56 7.89 }\"")
@@ -224,6 +226,10 @@ func runSample(args []string) error {
 			}
 		}
 		sample.Cpu = buildLinuxCpu(curCpu, prevCpuCounters, cpuElapsedMs, nil, runtime.NumCPU())
+		// Phase 4 host extras (Linux only): mean cpu freq and statfs
+		// disks. Both are best-effort: failures degrade to null/absent.
+		sample.Cpu.AvgFreqMHz = readAvgFreqMHz(*sysCpuRoot, *cpuinfoPath)
+		sample.Disks = readDisks(defaultDiskPaths)
 		// Busy percents fill on Linux even when no hwmon sensor exists;
 		// darwin paths never set them (absent in JSON via omitempty).
 		t := withDrmBusy(readHwmonTemp(*hwmonRoot), *drmRoot)
