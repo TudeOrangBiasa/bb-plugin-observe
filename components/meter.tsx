@@ -53,7 +53,7 @@ export function StatTile({
       <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
         {label}
       </div>
-      <div className={cn("mt-0.5 truncate text-xl font-semibold tabular-nums", toneText[tone])}>
+      <div className={cn("mt-0.5 truncate text-lg font-semibold tabular-nums sm:text-xl", toneText[tone])}>
         {value}
       </div>
       {hint === undefined ? null : (
@@ -170,22 +170,22 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
     <div className="shrink-0 px-4 pt-3 md:px-5">
       <Card className="p-4">
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-        <div className="flex items-baseline gap-3">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className={cn("text-4xl font-semibold tabular-nums leading-none", toneText[tone])}>
             {formatPercent(used, 1)}
           </span>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-medium">in use</span>
               <LevelPill pressure={pressure} />
             </div>
-            <div className="truncate text-xs text-muted-foreground">
+            <div className="text-xs leading-snug text-muted-foreground">
               {formatBytes(sample.totalBytes)} physical memory · {cpuText}
             </div>
           </div>
         </div>
 
-        <div className="grid shrink-0 grid-cols-2 gap-x-6 gap-y-1 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid w-full grid-cols-2 gap-x-6 gap-y-3 sm:w-auto sm:flex-none sm:grid-cols-3 lg:grid-cols-6">
           <StatTile
             label="Headroom"
             value={formatBytes(sample.headroomBytes)}

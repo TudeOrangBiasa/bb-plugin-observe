@@ -478,7 +478,7 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
           {node.children.map((child, index) => (
             <div
               key={index}
-              className={GROW_KINDS.has(child.kind) ? "min-w-0 flex-1 basis-40" : "shrink-0"}
+              className={GROW_KINDS.has(child.kind) ? "min-w-0 flex-1 basis-32 sm:basis-40" : "shrink-0"}
             >
               {renderNode(child, depth + 1, ctx, "row")}
             </div>
