@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   consumerSchema,
   cpuSampleSchema,
+  ioCountersSchema,
   pressureLevelSchema,
   processKindSchema,
   processSchema,
@@ -87,6 +88,8 @@ const sampleOutputSchema = z
     cpu: cpuSampleSchema.nullable().optional(),
     /** Additive temp field (hwmon Celsius on linux, pmset thermal on darwin). */
     temp: tempSampleSchema.nullable().optional(),
+    /** Additive (Phase 5) IO counters; nulls on darwin hosts, which have no /proc source. */
+    io: ioCountersSchema.nullable().optional(),
   })
   .strict();
 export type HostSampleOutput = z.infer<typeof sampleOutputSchema>;

@@ -279,6 +279,20 @@ function mapGoTemp(raw: unknown): HostSampleOutput["temp"] {
   };
 }
 
+/** Go sample `io` object -> host contract io, or null when absent/misshapen (darwin Go). */
+function mapGoIo(raw: unknown): HostSampleOutput["io"] {
+  if (raw === null || typeof raw !== "object") return null;
+  const io = raw as Record<string, unknown>;
+  const counter = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  return {
+    diskReadBytesTotal: counter(io.diskReadBytesTotal),
+    diskWriteBytesTotal: counter(io.diskWriteBytesTotal),
+    netRxBytesTotal: counter(io.netRxBytesTotal),
+    netTxBytesTotal: counter(io.netTxBytesTotal),
+  };
+}
+
 async function sampleViaGo(
   binPath: string,
   input: HostSampleInput,
@@ -371,6 +385,7 @@ async function sampleViaGo(
     pageSize: typeof out.pageSize === "number" ? out.pageSize : null,
     cpu: mapGoCpu(out.cpu),
     temp: mapGoTemp(out.temp),
+    io: mapGoIo(out.io),
   };
 }
 

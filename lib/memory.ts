@@ -448,6 +448,10 @@ export async function sampleDarwin(previous: RateCursor | null): Promise<SampleR
       temp: parsePmsetTherm(pmsetText),
       // Phase 4: the TS fallback does not statfs; the Go Linux core owns disks.
       disks: null,
+      // Phase 5: the TS fallback does not parse /proc/net/dev or
+      // /proc/diskstats; the Go Linux core owns the IO counters. Nulls,
+      // never invented zeroes, so the store derives no rates from them.
+      io: { diskReadBytesTotal: null, diskWriteBytesTotal: null, netRxBytesTotal: null, netTxBytesTotal: null },
     },
   };
 }
@@ -533,6 +537,9 @@ async function sampleLinux(previous: RateCursor | null): Promise<SampleResult> {
       },
       temp,
       disks: null,
+      // Phase 5: see sampleDarwin. The TS fallback does not read the IO
+      // counter sources; the Go Linux core owns them.
+      io: { diskReadBytesTotal: null, diskWriteBytesTotal: null, netRxBytesTotal: null, netTxBytesTotal: null },
     },
   };
 }

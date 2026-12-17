@@ -82,6 +82,8 @@ export interface GoSampleOutput {
   temp?: TempSample;
   /** Phase 4: statfs disks (Go Linux core); absent on older binaries/darwin. */
   disks?: MemorySample["disks"];
+  /** Phase 5: cumulative IO counters (Go Linux core); absent on older binaries/darwin. */
+  io?: MemorySample["io"];
   loadavg?: { load1: number; load5: number; load15: number } | null;
 }
 
@@ -451,6 +453,11 @@ export async function classifyGoCore(): Promise<GoClassifyOutput> {
   return out;
 }
 
+/** One Go IO counter, narrowed defensively: finite non-negative numbers only. */
+function goIoCounterOrNull(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 /** The Go sample fields, narrowed to the `MemorySample` contract. */
 export function goSampleToMemorySample(out: GoSampleOutput): MemorySample {
   return {
@@ -473,6 +480,16 @@ export function goSampleToMemorySample(out: GoSampleOutput): MemorySample {
     ...(out.cpu !== undefined && out.cpu !== null ? { cpu: out.cpu } : {}),
     ...(out.temp !== undefined && out.temp !== null ? { temp: out.temp } : {}),
     ...(out.disks !== undefined && out.disks !== null ? { disks: out.disks } : {}),
+    ...(out.io !== undefined && out.io !== null
+      ? {
+          io: {
+            diskReadBytesTotal: goIoCounterOrNull(out.io.diskReadBytesTotal),
+            diskWriteBytesTotal: goIoCounterOrNull(out.io.diskWriteBytesTotal),
+            netRxBytesTotal: goIoCounterOrNull(out.io.netRxBytesTotal),
+            netTxBytesTotal: goIoCounterOrNull(out.io.netTxBytesTotal),
+          },
+        }
+      : {}),
   };
 }
 

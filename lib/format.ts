@@ -59,6 +59,20 @@ export function formatRate(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond * 60)}/min`;
 }
 
+/**
+ * Bandwidth in bytes per second for the Phase 5 IO tiles and sparklines:
+ * whole bytes below 1 KiB, one decimal above ("999 B/s", "1.5 KB/s",
+ * "2.0 MB/s"). Non-finite or negative input reads "0 B/s" rather than a
+ * fabricated rate, matching formatRate's null handling above.
+ */
+export function formatBps(bytesPerSecond: number): string {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "0 B/s";
+  if (bytesPerSecond < 1024) return `${Math.round(bytesPerSecond)} B/s`;
+  if (bytesPerSecond < 1024 * 1024) return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
+  if (bytesPerSecond < 1024 * 1024 * 1024) return `${(bytesPerSecond / (1024 * 1024)).toFixed(1)} MB/s`;
+  return `${(bytesPerSecond / (1024 * 1024 * 1024)).toFixed(1)} GB/s`;
+}
+
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;

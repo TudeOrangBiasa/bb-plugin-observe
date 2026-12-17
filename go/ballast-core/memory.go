@@ -37,6 +37,9 @@ type MemorySample struct {
 	// Disks is set by the Linux sample command (disk.go, statfs);
 	// additive, omitempty so darwin output is unchanged.
 	Disks []DiskSample `json:"disks,omitempty"`
+	// Io is set by the Linux sample command (io.go, /proc counters);
+	// additive, omitempty so darwin output is unchanged.
+	Io *IoCounters `json:"io,omitempty"`
 }
 
 // parseMeminfo mirrors lib/memory.ts parseMeminfo: "Key: N kB" -> bytes (N*1024), keys lowercased.
