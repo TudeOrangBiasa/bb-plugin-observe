@@ -18,6 +18,7 @@ export const SPEC_MAX_NODES = 600;
 export const SPEC_MAX_CHILDREN = 60;
 export const SPEC_MAX_SERIES_POINTS = 400;
 export const SPEC_MAX_STRIP_POINTS = 90;
+export const SPEC_MAX_HEATMAP_WEEKS = 53;
 
 export const specToneSchema = z.enum(["good", "warn", "critical", "info", "neutral", "cold", "warm"]);
 export type SpecTone = z.infer<typeof specToneSchema>;
@@ -80,6 +81,7 @@ export type UiNode =
   | { kind: "gauge"; label: string; valuePercent: number; note?: string }
   | { kind: "segmented"; segments: Array<{ label: string; percent: number; tone?: SpecTone }> }
   | { kind: "strip"; label: string; values: Array<boolean | null>; ariaLabel: string }
+  | { kind: "heatmap"; label: string; weeks: Array<Array<0 | 1 | 2 | null>>; ariaLabel?: string }
   | {
       kind: "rows";
       title?: string;
@@ -248,6 +250,19 @@ const stripNodeSchema = z
   })
   .strict();
 
+const heatmapNodeSchema = z
+  .object({
+    kind: z.literal("heatmap"),
+    label: shortText,
+    // Week columns (Monday..Sunday per week). Cell encoding: 0 or null is
+    // no data, 1 is ok, 2 is failed. Capped at 53 weeks to bound payload.
+    weeks: z
+      .array(z.array(z.union([z.literal(0), z.literal(1), z.literal(2), z.null()])).length(7))
+      .max(SPEC_MAX_HEATMAP_WEEKS),
+    ariaLabel: z.string().max(500).optional(),
+  })
+  .strict();
+
 const rowsNodeSchema = z
   .object({
     kind: z.literal("rows"),
@@ -292,6 +307,7 @@ export const uiNodeSchema: z.ZodType<UiNode> = z.discriminatedUnion("kind", [
   gaugeNodeSchema,
   segmentedNodeSchema,
   stripNodeSchema,
+  heatmapNodeSchema,
   rowsNodeSchema,
   buttonNodeSchema,
 ]) as unknown as z.ZodType<UiNode>;

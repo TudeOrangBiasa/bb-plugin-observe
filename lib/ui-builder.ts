@@ -95,6 +95,33 @@ export function consumerIsHigh(consumer: Consumer, totalBytes: number): boolean 
   return totalBytes > 0 && consumer.bytes / totalBytes >= HIGH_SHARE_OF_TOTAL;
 }
 
+/**
+ * Phase 6 calendar heatmap: turn the ascending 90d strip (store day buckets
+ * ending now) into Monday-start week columns of exactly 7 cells. Cell
+ * encoding matches the `heatmap` node in lib/ui-spec.ts: 1 = ok, 2 = failed,
+ * 0/null = no data. Leading cells pad to the weekday offset of the first
+ * bucket in LOCAL time (Monday = 0 .. Sunday = 6); the final week pads with
+ * 0 up to length 7. Padding cells are explicit no-data (0), never fabricated
+ * probe results. Empty input yields no weeks. A 90-day strip produces at
+ * most 14 weeks, well under the heatmap schema cap of 53.
+ */
+export function calendarizeStrip90(
+  strip90: readonly { atMs: number; ok: boolean | null }[],
+): Array<Array<0 | 1 | 2 | null>> {
+  if (strip90.length === 0) return [];
+  const offset = (new Date(strip90[0].atMs).getDay() + 6) % 7;
+  const cells: Array<0 | 1 | 2 | null> = [];
+  for (let i = 0; i < offset; i += 1) cells.push(0);
+  for (const point of strip90) cells.push(point.ok === true ? 1 : point.ok === false ? 2 : 0);
+  while (cells.length % 7 !== 0) cells.push(0);
+  const weeks: Array<Array<0 | 1 | 2 | null>> = [];
+  for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
+  return weeks;
+}
+
+/** Phase 6: fixed bin count for the overview headroom distribution histogram. */
+export const HEADROOM_HISTOGRAM_BINS = 12;
+
 export const ATTRIBUTION_TEXT =
   "Per-process figures are resident set size. Shared pages count once per process that maps them, " +
   "so this table sums to more than the machine holds, rank with it, reconcile with the totals above.";
@@ -603,6 +630,40 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
 
   const children: UiNode[] = [historyCard, ...dashboardCards];
 
+  // Phase 6 headroom distribution: 12 equal-width bins over the plotted
+  // headroom range, counting the same chartPoints the area chart draws, so
+  // bin counts always sum to chartPoints.length. Skipped below 12 points
+  // (a histogram of a handful of samples says nothing) and when every point
+  // is equal (zero width has no bins to draw).
+  if (chartPoints.length >= 12) {
+    const values = chartPoints.map((point) => point.headroomBytes);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    if (max > min) {
+      const width = (max - min) / HEADROOM_HISTOGRAM_BINS;
+      const counts = new Array<number>(HEADROOM_HISTOGRAM_BINS).fill(0);
+      for (const value of values) {
+        // The maximum lands in the last bin via the clamp.
+        const index = Math.min(HEADROOM_HISTOGRAM_BINS - 1, Math.floor((value - min) / width));
+        counts[index] += 1;
+      }
+      children.push({
+        kind: "card",
+        title: "Headroom distribution",
+        children: [
+          {
+            kind: "chart",
+            chartKind: "bar",
+            labels: Array.from({ length: HEADROOM_HISTOGRAM_BINS }, (_, i) => formatBytes(min + i * width)),
+            series: [{ name: "Samples", values: counts }],
+            unit: "samples",
+            source: "range distribution",
+          },
+        ],
+      });
+    }
+  }
+
   if (input.byKind.length > 0) {
     children.push({
       kind: "card",
@@ -847,12 +908,19 @@ export function buildServicesSpec(input: ServicesSpecInput): UiNode {
       },
     ];
     if (strip90 !== null) {
+      const strip90Summary = `${monitor.name}: last 90 days, ${strip90.filter((point) => point.ok === true).length} ok days, ${strip90.filter((point) => point.ok === false).length} failed days, ${strip90.filter((point) => point.ok === null).length} days without a probe`;
       children.push({
         kind: "strip",
         label: "90d",
         values: strip90.map((point) => point.ok),
-        ariaLabel: `${monitor.name}: last 90 days, ${strip90.filter((point) => point.ok === true).length} ok days, ${strip90.filter((point) => point.ok === false).length} failed days, ${strip90.filter((point) => point.ok === null).length} days without a probe`,
+        ariaLabel: strip90Summary,
       });
+      // Phase 6 calendar heatmap of the same 90d strip, after the strip and
+      // before the metrics row. Only when calendarizing yields weeks.
+      const weeks = calendarizeStrip90(strip90);
+      if (weeks.length > 0) {
+        children.push({ kind: "heatmap", label: "90 days", weeks, ariaLabel: strip90Summary });
+      }
     }
     children.push(
       {

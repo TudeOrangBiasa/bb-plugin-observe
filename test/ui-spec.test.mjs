@@ -13,11 +13,13 @@ import {
   validateSpecDepth,
 } from "../lib/ui-spec.ts";
 import {
+  HEADROOM_HISTOGRAM_BINS,
   HISTORY_DEFAULT_RANGE_MS,
   buildActivitySpec,
   buildOverviewSpec,
   buildServicesSpec,
   buildThreadsSpec,
+  calendarizeStrip90,
 } from "../lib/ui-builder.ts";
 import { formatBytes, formatPercent } from "../lib/format.ts";
 
@@ -486,4 +488,141 @@ test("builder overview: donut, bar chart and High now card render, axis labels a
   const rowsTitles = collect(spec, "rows").map((row) => row.title);
   assert.ok(rowsTitles.includes("High now"), `rows: ${rowsTitles}`);
   assert.ok(rowsTitles.includes("Needs attention"), `rows: ${rowsTitles}`);
+});
+
+/* ---------------- Phase 6: calendar heatmap ---------------- */
+
+// Local-noon constructors keep the weekday identical in builder and test in
+// any timezone (a midnight bucket could shift a date across DST edges).
+const DAY = 86_400_000;
+const mondayMs = new Date(2026, 11, 14, 12).getTime(); // Mon 14 Dec 2026
+const stripFrom = (startMs, oks) => oks.map((ok, i) => ({ atMs: startMs + i * DAY, ok }));
+
+test("calendarizeStrip90: empty input yields no weeks", () => {
+  assert.deepEqual(calendarizeStrip90([]), []);
+});
+
+test("calendarizeStrip90: Monday start needs no leading pad, ok/fail/null map to 1/2/0", () => {
+  assert.equal((new Date(mondayMs).getDay() + 6) % 7, 0, "fixture anchor must be a Monday");
+  assert.deepEqual(calendarizeStrip90(stripFrom(mondayMs, [true, false, null])), [[1, 2, 0, 0, 0, 0, 0]]);
+});
+
+test("calendarizeStrip90: Wednesday start pads two leading no-data cells", () => {
+  const wednesdayMs = mondayMs + 2 * DAY;
+  assert.equal((new Date(wednesdayMs).getDay() + 6) % 7, 2, "fixture anchor must be a Wednesday");
+  assert.deepEqual(calendarizeStrip90(stripFrom(wednesdayMs, [true])), [[0, 0, 1, 0, 0, 0, 0]]);
+});
+
+test("calendarizeStrip90: exact week stays one week, partial final week pads to 7", () => {
+  const full = calendarizeStrip90(stripFrom(mondayMs, [true, true, false, null, true, false, true]));
+  assert.deepEqual(full, [[1, 1, 2, 0, 1, 2, 1]]);
+  const partial = calendarizeStrip90(stripFrom(mondayMs, [true, false, null, true, true, false, null, true, false]));
+  assert.deepEqual(partial, [
+    [1, 2, 0, 1, 1, 2, 0],
+    [1, 2, 0, 0, 0, 0, 0],
+  ]);
+  for (const week of partial) assert.equal(week.length, 7);
+});
+
+test("builder services: heatmap node after the 90d strip encodes the calendarized strip", () => {
+  const oks = [true, false, null, true, true, false, null, true, false];
+  const view = monitorFixture({ strip90: stripFrom(mondayMs, oks) });
+  const spec = buildServicesSpec({ monitors: [view], nowMs: NOW });
+  const heatmaps = collect(spec, "heatmap");
+  assert.equal(heatmaps.length, 1);
+  assert.equal(heatmaps[0].label, "90 days");
+  assert.deepEqual(heatmaps[0].weeks, [
+    [1, 2, 0, 1, 1, 2, 0],
+    [1, 2, 0, 0, 0, 0, 0],
+  ]);
+  assert.equal(
+    heatmaps[0].ariaLabel,
+    "Homelab health: last 90 days, 4 ok days, 3 failed days, 2 days without a probe",
+  );
+  const [card] = spec.children;
+  const kinds = card.children.map((node) => node.kind);
+  assert.deepEqual(kinds.slice(0, 4), ["row", "strip", "strip", "heatmap"]);
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+});
+
+test("builder services: no heatmap node when strip90 is empty", () => {
+  const spec = buildServicesSpec({ monitors: [monitorFixture({ strip90: [] })], nowMs: NOW });
+  assert.equal(collect(spec, "heatmap").length, 0);
+});
+
+/* ---------------- Phase 6: headroom distribution histogram ---------------- */
+
+function metricPointFixture(atMs, headroomBytes, overrides = {}) {
+  return {
+    atMs,
+    cpuUsedPercent: 10,
+    memUsedPercent: 40,
+    load1: null,
+    headroomBytes,
+    swapUsedBytes: null,
+    compressedBytes: null,
+    cpuCelsius: 60,
+    gpuCelsius: null,
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
+    ...overrides,
+  };
+}
+
+test("builder overview: headroom distribution bins 12 points into 12 bins summing to the point count", () => {
+  const headrooms = [0, 0, 100, 200, 200, 200, 300, 400, 500, 600, 700, 1100];
+  const metricPoints = headrooms.map((value, i) => metricPointFixture(NOW - (11 - i) * 60_000, value));
+  const spec = buildOverviewSpec(overviewInput({ rangeMs: 3_600_000, metricPoints }));
+  const card = collect(spec, "card").find((node) => node.title === "Headroom distribution");
+  assert.ok(card !== undefined, "expected a Headroom distribution card");
+  const [chart] = collect(card, "chart");
+  assert.equal(chart.chartKind, "bar");
+  assert.equal(chart.unit, "samples");
+  assert.equal(chart.source, "range distribution");
+  assert.equal(chart.labels.length, HEADROOM_HISTOGRAM_BINS);
+  assert.equal(chart.labels[0], formatBytes(0));
+  assert.deepEqual(chart.series[0].values, [2, 1, 3, 1, 1, 1, 1, 1, 0, 0, 0, 1]);
+  assert.equal(
+    chart.series[0].values.reduce((sum, count) => sum + count, 0),
+    metricPoints.length,
+  );
+  // Placed after the history/dashboard area and before Memory by kind (donut card).
+  const titles = spec.children.map((node) => node.title);
+  const histogramAt = titles.indexOf("Headroom distribution");
+  assert.ok(histogramAt > 0, `histogram position in ${titles}`);
+  assert.ok(titles.indexOf("Memory by kind") > histogramAt, `order in ${titles}`);
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+});
+
+test("builder overview: histogram absent below 12 points and when all headrooms are equal", () => {
+  const few = buildOverviewSpec(overviewInput());
+  assert.equal(collect(few, "card").some((node) => node.title === "Headroom distribution"), false);
+  const flatPoints = Array.from({ length: 12 }, (_, i) => metricPointFixture(NOW - (11 - i) * 60_000, 500));
+  const flat = buildOverviewSpec(overviewInput({ rangeMs: 3_600_000, metricPoints: flatPoints }));
+  assert.equal(collect(flat, "card").some((node) => node.title === "Headroom distribution"), false);
+});
+
+/* ---------------- Phase 6: 1h range sparkline alignment ---------------- */
+
+test("builder overview 1h: sparse nulls keep 1:1 sparkline lengths and an aligned area chart", () => {
+  const metricPoints = [
+    metricPointFixture(NOW - 240_000, 300, { cpuUsedPercent: 10, cpuCelsius: 60 }),
+    metricPointFixture(NOW - 180_000, null, { cpuUsedPercent: null, cpuCelsius: null }),
+    metricPointFixture(NOW - 120_000, 400, { cpuUsedPercent: 20, cpuCelsius: 62 }),
+    metricPointFixture(NOW - 60_000, 500, { cpuUsedPercent: null, cpuCelsius: null }),
+    metricPointFixture(NOW, 600, { cpuUsedPercent: 30, cpuCelsius: 64 }),
+  ];
+  const spec = buildOverviewSpec(
+    overviewInput({ rangeMs: 3_600_000, metricPoints, dashboardPoints: undefined }),
+  );
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+  const sparks = Object.fromEntries(collect(spec, "sparkline").map((node) => [node.label, node]));
+  for (const label of ["CPU", "Memory", "Temperature"]) {
+    assert.equal(sparks[label].values.length, metricPoints.length, `${label} length`);
+  }
+  assert.deepEqual(sparks.CPU.values, [10, null, 20, null, 30]);
+  assert.deepEqual(sparks.Temperature.values, [60, null, 62, null, 64]);
+  const area = collect(spec, "chart").find((chart) => chart.chartKind === "area");
+  assert.deepEqual(area.series[0].values, [300, 400, 500, 600]);
+  assert.equal(area.labels.length, area.series[0].values.length);
 });
