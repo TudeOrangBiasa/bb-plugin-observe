@@ -21,6 +21,7 @@
   "files": [
     "app.tsx",
     "server.ts",
+    "host.ts",
     "lib",
     "components",
     "hooks",
@@ -41,6 +42,7 @@
     },
     "server": "./server.ts",
     "app": "./app.tsx",
+    "host": "./host.ts",
     "skills": [
       "skills"
     ]

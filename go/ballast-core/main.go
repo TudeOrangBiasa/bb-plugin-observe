@@ -10,7 +10,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
+	"time"
 )
 
 func main() {
@@ -38,8 +40,8 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ballast-core <sample|classify|group> [flags]")
-	fmt.Fprintln(os.Stderr, "  sample   read /proc/meminfo totals, print pressure tier JSON")
-	fmt.Fprintln(os.Stderr, "  classify read ps stdin (--stdin/--file) or live /proc, print processes by RSS; --group (live only) also attributes by path from a stdin {titles,paths} catalog and prints rows+consumers/threads/byKind")
+	fmt.Fprintln(os.Stderr, "  sample   read /proc/meminfo totals (linux) or vm_stat+sysctl (darwin; --vmstat-file/--sysctl-file fixtures force darwin parsing on any GOOS), print pressure tier JSON")
+	fmt.Fprintln(os.Stderr, "  classify read ps stdin (--stdin/--file) or live (/proc on linux, /bin/ps -eo pid,ppid,rss,comm,args on darwin), print processes by RSS; --group (live only) also attributes by path from a stdin {titles,paths} catalog and prints rows+consumers/threads/byKind")
 	fmt.Fprintln(os.Stderr, "  group    read {rows,titles,minBytes} JSON on stdin, print consumers/threads/byKind")
 }
 
@@ -63,6 +65,12 @@ type sampleOutput struct {
 	SampleSeconds     int           `json:"sampleSeconds"`
 	NeedsProcessTable bool          `json:"needsProcessTable"`
 	LoadAvg           *LoadAvg      `json:"loadavg"`
+	// Darwin-only rate-cursor fields (nil on linux, so linux output is
+	// byte-identical to before). A stateless per-call shim needs the raw
+	// counters to advance its own cursor between calls.
+	SwapInPages  *int64 `json:"swapInPages,omitempty"`
+	SwapOutPages *int64 `json:"swapOutPages,omitempty"`
+	PageSize     *int64 `json:"pageSize,omitempty"`
 }
 
 func runSample(args []string) error {
@@ -70,6 +78,11 @@ func runSample(args []string) error {
 	meminfoPath := fs.String("meminfo", "/proc/meminfo", "path to meminfo")
 	vmstatPath := fs.String("vmstat", "/proc/vmstat", "path to vmstat (swap counters)")
 	loadavgPath := fs.String("loadavg", "/proc/loadavg", "path to loadavg")
+	// Darwin fixture overrides: naming either file forces the darwin
+	// vm_stat/sysctl parser on any GOOS (the unread one is exec'd on
+	// darwin, and must also be given off-darwin). Tests use both.
+	vmstatFile := fs.String("vmstat-file", "", "darwin vm_stat text file (forces darwin sampling)")
+	sysctlFile := fs.String("sysctl-file", "", "darwin sysctl -n hw.memsize/vm.swapusage/pressure 3-line file (forces darwin sampling)")
 	sampleSeconds := fs.Int("sample-seconds", 10, "configured sample interval in seconds (TS default 10)")
 	// Optional previous swap cursor so a shim that persists the cursor can get
 	// a real swap rate. Without these, rates are 0, exactly like a TS first sample.
@@ -99,32 +112,51 @@ func runSample(args []string) error {
 		MinHeadroomGb: *minHeadGb, SwapRateMbPerMin: *swapRateMb,
 	}
 
-	data, err := os.ReadFile(*meminfoPath)
-	if err != nil {
-		return err
-	}
-	info := parseMeminfo(string(data))
-	var curIn, curOut int64
-	if vmData, err := os.ReadFile(*vmstatPath); err == nil {
-		curIn, curOut = parseVmstatSwap(string(vmData))
-	}
 	var prev *swapCursor
 	if *prevSwapIn >= 0 {
 		prev = &swapCursor{swapInPages: *prevSwapIn, swapOutPages: *prevSwapOut, pageSize: 4096, atMs: 0}
+	}
+	useDarwin := runtime.GOOS == "darwin" || *vmstatFile != "" || *sysctlFile != ""
+	var sample MemorySample
+	var darwinCursor *swapCursor
+	if useDarwin {
+		vmStatText, sysctlText, derr := readDarwinSampleInputs(*vmstatFile, *sysctlFile)
+		if derr != nil {
+			return derr
+		}
+		// Page size for the previous cursor is informational only; rates
+		// use the current vm_stat page size, as in TS sampleDarwin.
+		var s MemorySample
+		var cur swapCursor
+		s, cur = buildSampleDarwin(vmStatText, sysctlText, prev, *prevElapsedMs, time.Now().UnixMilli())
+		sample = s
+		darwinCursor = &cur
+	} else {
+		data, err := os.ReadFile(*meminfoPath)
+		if err != nil {
+			return err
+		}
+		info := parseMeminfo(string(data))
+		var curIn, curOut int64
+		if vmData, err := os.ReadFile(*vmstatPath); err == nil {
+			curIn, curOut = parseVmstatSwap(string(vmData))
+		}
 		// buildSampleLinux computes elapsed as now-prev.atMs; instead pass prev
 		// pinned so elapsed equals --prev-elapsed-ms exactly.
-	}
-	sample := buildSampleLinux(info, curIn, curOut, prev)
-	if prev != nil && *prevElapsedMs > 0 {
-		// Recompute rates with the shim-supplied elapsed window (rate rule in
-		// memory.ts rate(): backwards counter or no elapsed -> 0).
-		sample.SwapInRate = rateBytesPerSec(curIn, *prevSwapIn, *prevElapsedMs, 4096)
-		sample.SwapOutRate = rateBytesPerSec(curOut, *prevSwapOut, *prevElapsedMs, 4096)
+		sample = buildSampleLinux(info, curIn, curOut, prev)
+		if prev != nil && *prevElapsedMs > 0 {
+			// Recompute rates with the shim-supplied elapsed window (rate rule in
+			// memory.ts rate(): backwards counter or no elapsed -> 0).
+			sample.SwapInRate = rateBytesPerSec(curIn, *prevSwapIn, *prevElapsedMs, 4096)
+			sample.SwapOutRate = rateBytesPerSec(curOut, *prevSwapOut, *prevElapsedMs, 4096)
+		}
 	}
 	pressure := evaluatePressure(sample, thresholds)
 	var load *LoadAvg
-	if loadData, err := os.ReadFile(*loadavgPath); err == nil {
-		load = parseLoadavg(string(loadData))
+	if !useDarwin {
+		if loadData, err := os.ReadFile(*loadavgPath); err == nil {
+			load = parseLoadavg(string(loadData))
+		}
 	}
 	out := sampleOutput{
 		MemorySample:      sample,
@@ -137,6 +169,12 @@ func runSample(args []string) error {
 		SampleSeconds:     ss,
 		NeedsProcessTable: needsProcessTable(pressure.Level),
 		LoadAvg:           load,
+	}
+	if darwinCursor != nil {
+		inP, outP, ps := darwinCursor.swapInPages, darwinCursor.swapOutPages, darwinCursor.pageSize
+		out.SwapInPages = &inP
+		out.SwapOutPages = &outP
+		out.PageSize = &ps
 	}
 	return json.NewEncoder(os.Stdout).Encode(out)
 }
@@ -163,6 +201,15 @@ func runClassify(args []string) error {
 	fs.Var(&exemptList, "exempt-pattern", "substring that exempts a process (repeatable; authorize() exempt check)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	procRootExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "proc-root" {
+			procRootExplicit = true
+		}
+	})
+	if procRootExplicit && runtime.GOOS == "darwin" {
+		return fmt.Errorf("live /proc mode is linux-only; on darwin classify reads processes via /bin/ps")
 	}
 	if *groupLive && (*useStdin || *filePath != "") {
 		return fmt.Errorf("--group is live-only: it cannot be combined with --stdin or --file (use the group subcommand for ps-mode grouping)")
@@ -193,7 +240,11 @@ func runClassify(args []string) error {
 			return err
 		}
 	default:
-		rows, err = readLiveProc(*procRoot)
+		if runtime.GOOS == "darwin" {
+			rows, err = readLiveDarwinPs()
+		} else {
+			rows, err = readLiveProc(*procRoot)
+		}
 		if err != nil {
 			return err
 		}

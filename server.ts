@@ -48,6 +48,7 @@ import {
   liveGroupGoCore,
   sampleGoCore,
 } from "./lib/gocore";
+import { hostContract, type HostSampleOutput } from "./lib/host-contract";
 import { DEFAULT_THRESHOLDS, evaluatePressure, usedFraction } from "./lib/pressure";
 import { groupByThread, groupConsumers, readProcesses, totalsByKind } from "./lib/procs";
 import { applyRelief, buildPlan, type RelieveConfig } from "./lib/relieve";
@@ -167,6 +168,15 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, MIGRATIONS);
   const store = new Store(db);
+
+  /**
+   * Typed client for this plugin's bb.host entry (host.ts, runs on the
+   * enrolled target machine). Created in the factory per the SDK docs;
+   * methods are only called from tool/CLI handlers, i.e. after plugin
+   * registration has completed. No signals are declared, so there is
+   * nothing to subscribe to.
+   */
+  const hostClient = bb.hosts.experimental_client({ contract: hostContract });
 
   const settings = bb.settings.define({
     watchPercent: { type: "number", label: "Watch at (% of memory used)", default: DEFAULT_THRESHOLDS.watchPercent },
@@ -514,6 +524,9 @@ export default async function plugin(bb: BbPluginApi) {
     threads: Consumer[];
     selfPids: Set<number>;
     titles: Map<string, string>;
+    /** Remote-only: enrolled machine name + which host core answered. */
+    machineName?: string;
+    samplingSource?: "go-darwin" | "ts-darwin";
   }
 
   /**
@@ -640,6 +653,195 @@ export default async function plugin(bb: BbPluginApi) {
       return await snapshotInFlight;
     } finally {
       snapshotInFlight = null;
+    }
+  }
+
+  /* ------------- remote (enrolled machine) sampling ------------- */
+
+  /**
+   * Resolve a user-supplied machine selector (enrolled host id or machine
+   * name, exact then case-insensitive) to a host id via the SDK hosts
+   * list. Throws a named error when nothing (or ambiguously many) match;
+   * callers surface it rather than silently sampling the local machine.
+   */
+  async function resolveMachineHostId(machine: string): Promise<{ hostId: string; name: string }> {
+    const hosts = await bb.sdk.hosts.list();
+    const wanted = machine.trim();
+    const byId = hosts.find((host) => host.id === wanted);
+    if (byId !== undefined) return { hostId: byId.id, name: byId.name };
+    const exact = hosts.filter((host) => host.name === wanted);
+    const matches =
+      exact.length > 0
+        ? exact
+        : hosts.filter((host) => host.name.toLowerCase() === wanted.toLowerCase());
+    if (matches.length === 1) return { hostId: matches[0].id, name: matches[0].name };
+    if (matches.length === 0) {
+      const known = hosts.map((host) => host.name).join(", ");
+      throw new Error(
+        `No enrolled machine named "${machine}". Known machines: ${known === "" ? "(none)" : known}.`,
+      );
+    }
+    throw new Error(`Machine name "${machine}" is ambiguous; pass a host id instead.`);
+  }
+
+  /** Per-host swap-rate cursors and smoothing windows for remote samples. */
+  const remoteCursors = new Map<
+    string,
+    { swapInPages: number; swapOutPages: number; atMs: number; inWindow: number[]; outWindow: number[] }
+  >();
+
+  function remoteSmooth(hostId: string, inRate: number, outRate: number): { inRate: number; outRate: number } {
+    let entry = remoteCursors.get(hostId);
+    if (entry === undefined) {
+      entry = { swapInPages: 0, swapOutPages: 0, atMs: 0, inWindow: [], outWindow: [] };
+      remoteCursors.set(hostId, entry);
+    }
+    return { inRate: smooth(entry.inWindow, inRate), outRate: smooth(entry.outWindow, outRate) };
+  }
+
+  /**
+   * Pressure for an enrolled machine, via one host `sample` RPC. The
+   * host entry tries the embedded Go darwin binary first and falls back
+   * to TS sampling in-host; `samplingSource` on the reply says which.
+   * `goCore=false` is forwarded so the host entry uses TS sampling while
+   * still sampling remotely. Any RPC failure throws, wrapped with the
+   * machine name: a remote request must never be answered with local
+   * numbers under a remote label.
+   */
+  async function readPressureRemote(config: Config, hostId: string, machineName: string): Promise<Pressure> {
+    const entry = remoteCursors.get(hostId);
+    const hasPrev = entry !== undefined && entry.atMs > 0;
+    let out: HostSampleOutput;
+    try {
+      out = await hostClient.call(
+        "sample",
+        {
+          sampleSeconds: config.sampleSeconds,
+          thresholds: config.thresholds,
+          useGoCore: config.goCore,
+          ...(hasPrev
+            ? {
+                prevSwapInPages: entry.swapInPages,
+                prevSwapOutPages: entry.swapOutPages,
+                prevElapsedMs: Date.now() - entry.atMs,
+              }
+            : {}),
+        },
+        { hostId },
+      );
+    } catch (cause) {
+      throw new Error(
+        `Remote memory sample failed for machine "${machineName}": ${
+          cause instanceof Error ? cause.message : String(cause)
+        }`,
+      );
+    }
+    if (out.swapInPages !== null && out.swapOutPages !== null) {
+      const existing = remoteCursorEntry(hostId);
+      existing.swapInPages = out.swapInPages;
+      existing.swapOutPages = out.swapOutPages;
+      existing.atMs = out.atMs;
+    }
+    const smoothed = remoteSmooth(hostId, out.swapInRate, out.swapOutRate);
+    return {
+      sample: {
+        atMs: out.atMs,
+        totalBytes: out.totalBytes,
+        freeBytes: out.freeBytes,
+        appBytes: out.appBytes,
+        wiredBytes: out.wiredBytes,
+        compressedBytes: out.compressedBytes,
+        cachedFileBytes: out.cachedFileBytes,
+        purgeableBytes: out.purgeableBytes,
+        headroomBytes: out.headroomBytes,
+        usedBytes: out.usedBytes,
+        swapTotalBytes: out.swapTotalBytes,
+        swapUsedBytes: out.swapUsedBytes,
+        swapInRate: smoothed.inRate,
+        swapOutRate: smoothed.outRate,
+        compressionRatio: out.compressionRatio,
+        kernelPressure: out.kernelPressure,
+      },
+      level: out.level,
+      reason: out.reason,
+      signals: out.signals,
+      thresholds: config.thresholds,
+    };
+  }
+
+  function remoteCursorEntry(hostId: string) {
+    let entry = remoteCursors.get(hostId);
+    if (entry === undefined) {
+      entry = { swapInPages: 0, swapOutPages: 0, atMs: 0, inWindow: [], outWindow: [] };
+      remoteCursors.set(hostId, entry);
+    }
+    return entry;
+  }
+
+  const remoteSnapshotCache = new Map<string, { at: number; value: Snapshot }>();
+  const remoteSnapshotInFlight = new Map<string, Promise<Snapshot>>();
+
+  /**
+   * Full remote snapshot: pressure via host `sample`, rows/consumers/
+   * threads via one host `snapshot` RPC carrying the same thread titles
+   * and pathsByThread the local path attributes with. `selfPids` is the
+   * empty set by design: the server's pid is meaningless on the remote
+   * machine, and plan candidates are still gated by TS authorize().
+   * Caching is per-host and separate from the local snapshot cache, so
+   * remote and local answers can never be served for each other.
+   */
+  async function snapshotRemote(
+    config: Config,
+    hostId: string,
+    machineName: string,
+    maxAgeMs = SNAPSHOT_TTL_MS,
+  ): Promise<Snapshot> {
+    const cached = remoteSnapshotCache.get(hostId);
+    if (cached !== undefined && Date.now() - cached.at < maxAgeMs) return cached.value;
+    const inFlight = remoteSnapshotInFlight.get(hostId);
+    if (inFlight !== undefined) return inFlight;
+    const runPromise = (async (): Promise<Snapshot> => {
+      const [{ titles, pathsByThread }, pressure] = await Promise.all([
+        readThreadTitles(),
+        readPressureRemote(config, hostId, machineName),
+      ]);
+      let snap;
+      try {
+        snap = await hostClient.call(
+          "snapshot",
+          {
+            titles: Object.fromEntries(titles),
+            paths: pathsByThread,
+            useGoCore: config.goCore,
+          },
+          { hostId },
+        );
+      } catch (cause) {
+        throw new Error(
+          `Remote process snapshot failed for machine "${machineName}": ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        );
+      }
+      const value: Snapshot = {
+        pressure,
+        rows: snap.rows,
+        consumers: snap.consumers,
+        threads: snap.threads,
+        // Remote selfPids: empty by design (see above).
+        selfPids: new Set<number>(),
+        titles,
+        machineName,
+        samplingSource: snap.samplingSource,
+      };
+      remoteSnapshotCache.set(hostId, { at: Date.now(), value });
+      return value;
+    })();
+    remoteSnapshotInFlight.set(hostId, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      remoteSnapshotInFlight.delete(hostId);
     }
   }
 
@@ -1234,17 +1436,37 @@ export default async function plugin(bb: BbPluginApi) {
     presentation: {
       label: { pending: "Reading memory pressure", completed: "Read memory pressure" },
     },
-    parameters: z.object({}),
-    async execute() {
+    parameters: z.object({
+      machine: z
+        .string()
+        .optional()
+        .describe(
+          "Optional enrolled machine name or host id to sample remotely via bb.host (e.g. \"MacBook Pro Todayz\"). Omit for this machine.",
+        ),
+    }),
+    async execute({ machine }) {
       const config = await readConfig();
-      const snap = await snapshot(config);
-      return [
-        renderPressure(snap.pressure),
+      const snap =
+        machine === undefined || machine.trim() === ""
+          ? await snapshot(config)
+          : await (async () => {
+              const { hostId, name } = await resolveMachineHostId(machine);
+              return snapshotRemote(config, hostId, name);
+            })();
+      const lines = [renderPressure(snap.pressure)];
+      if (snap.machineName !== undefined) {
+        lines.push(
+          "",
+          `Machine: ${snap.machineName} (remote via bb.host, sampling: ${snap.samplingSource ?? "unknown"})`,
+        );
+      }
+      lines.push(
         "",
         renderConsumers("Largest consumers", snap.consumers, 12),
         "",
         renderConsumers("By BB thread", snap.threads, 8),
-      ].join("\n");
+      );
+      return lines.join("\n");
     },
   });
 
@@ -1320,8 +1542,8 @@ export default async function plugin(bb: BbPluginApi) {
     name: "ballast",
     summary: "Show memory pressure, find what is holding it, and get it back",
     commands: [
-      { name: "status", summary: "Memory pressure and the signals behind it", usage: "bb ballast status [--json]" },
-      { name: "top", summary: "Largest consumers, by tree and by thread", usage: "bb ballast top [--limit 20] [--json]" },
+      { name: "status", summary: "Memory pressure and the signals behind it", usage: "bb ballast status [--machine <name|hostId>] [--json]" },
+      { name: "top", summary: "Largest consumers, by tree and by thread", usage: "bb ballast top [--limit 20] [--machine <name|hostId>] [--json]" },
       { name: "plan", summary: "Relief candidates with ids", usage: "bb ballast plan [--refresh] [--json]" },
       {
         name: "relieve",
@@ -1353,24 +1575,64 @@ export default async function plugin(bb: BbPluginApi) {
       });
       const asJson = (value: unknown) => ok(JSON.stringify(value, null, 2));
 
+      const machineFlag = flag("--machine");
+      const snapshotForCli = async (): Promise<Snapshot> => {
+        if (machineFlag === null || machineFlag.trim() === "") return snapshot(config);
+        const { hostId, name } = await resolveMachineHostId(machineFlag);
+        return snapshotRemote(config, hostId, name);
+      };
+
       switch (command) {
         case "status": {
-          const snap = await snapshot(config);
-          if (json) return asJson(snap.pressure);
-          return ok(renderPressure(snap.pressure));
+          let snap: Snapshot;
+          try {
+            snap = await snapshotForCli();
+          } catch (cause) {
+            return {
+              exitCode: 1,
+              stderr: `bb ballast status: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+            };
+          }
+          if (json) {
+            return asJson(
+              snap.machineName === undefined
+                ? snap.pressure
+                : { ...snap.pressure, machine: snap.machineName, samplingSource: snap.samplingSource ?? null },
+            );
+          }
+          const text = renderPressure(snap.pressure);
+          return ok(
+            snap.machineName === undefined
+              ? text
+              : `${text}\n  Machine    ${snap.machineName} (remote via bb.host, sampling: ${snap.samplingSource ?? "unknown"})`,
+          );
         }
 
         case "top": {
           const limit = Math.min(100, Math.max(1, Number(flag("--limit") ?? 20) || 20));
-          const snap = await snapshot(config);
+          let snap: Snapshot;
+          try {
+            snap = await snapshotForCli();
+          } catch (cause) {
+            return {
+              exitCode: 1,
+              stderr: `bb ballast top: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+            };
+          }
           if (json) {
             return asJson({
               consumers: snap.consumers.slice(0, limit),
               threads: snap.threads.slice(0, limit),
+              ...(snap.machineName === undefined
+                ? {}
+                : { machine: snap.machineName, samplingSource: snap.samplingSource ?? null }),
             });
           }
           return ok(
             [
+              ...(snap.machineName === undefined
+                ? []
+                : [`Machine: ${snap.machineName} (remote via bb.host, sampling: ${snap.samplingSource ?? "unknown"})`, ""]),
               renderConsumers("Largest consumers", snap.consumers, limit),
               "",
               renderConsumers("By BB thread", snap.threads, limit),
