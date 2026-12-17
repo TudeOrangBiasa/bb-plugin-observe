@@ -34,6 +34,9 @@ type MemorySample struct {
 	// Temp is set by the sample command (temp.go); additive, omitempty so
 	// the pure memory builders keep their previous JSON shape in tests.
 	Temp *TempSample `json:"temp,omitempty"`
+	// Disks is set by the Linux sample command (disk.go, statfs);
+	// additive, omitempty so darwin output is unchanged.
+	Disks []DiskSample `json:"disks,omitempty"`
 }
 
 // parseMeminfo mirrors lib/memory.ts parseMeminfo: "Key: N kB" -> bytes (N*1024), keys lowercased.

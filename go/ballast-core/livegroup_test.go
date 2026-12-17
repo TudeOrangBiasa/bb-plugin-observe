@@ -381,6 +381,23 @@ func TestLiveGroupFakeProcEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(liveGroupFakeExpectedJSON), &want); err != nil {
 		t.Fatal(err)
 	}
+	// Phase 4: the fake stat files carry utime=stime=0 in both snapshots,
+	// so every live row gets a real instant reading of 0 (not nil). The
+	// TS-generated fixture above predates the field; pin it here rather
+	// than rewriting the captured JSON.
+	for i := range want.Consumers {
+		v := 0.0
+		want.Consumers[i].InstantCPUPercent = &v
+	}
+	for i := range want.Threads {
+		v := 0.0
+		want.Threads[i].InstantCPUPercent = &v
+	}
+	for _, row := range got.Rows {
+		if row.InstantCPUPercent == nil || *row.InstantCPUPercent != 0 {
+			t.Fatalf("pid %d instantCpuPercent = %v, want real 0", row.PID, row.InstantCPUPercent)
+		}
+	}
 	if !reflect.DeepEqual(got.Consumers, want.Consumers) {
 		gotJSON, _ := json.Marshal(got.Consumers)
 		t.Fatalf("consumers mismatch\ngot:  %s\nwant: %s", gotJSON, mustMixedJSON(t, want.Consumers))

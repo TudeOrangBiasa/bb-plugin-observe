@@ -63,6 +63,10 @@ export const cpuSampleSchema = z.object({
   load15: z.number().nullable(),
   cores: z.number().nullable(),
   counters: cpuCountersSchema.nullable().optional(),
+  /** Additive (Phase 4): iowait share of the counter delta window, percent. Null when not computable. */
+  ioWaitPercent: z.number().nullable().optional(),
+  /** Additive (Phase 4): mean scaling_cur_freq across online CPUs, MHz rounded. Null when no cpufreq/cpuinfo source. */
+  avgFreqMHz: z.number().nullable().optional(),
 });
 export type CpuSample = z.infer<typeof cpuSampleSchema>;
 
@@ -81,8 +85,23 @@ export const tempSampleSchema = z.object({
   cpuSpeedLimitPercent: z.number().nullable().optional(),
   gpuBusyPercent: z.number().nullable().optional(),
   vcnBusyPercent: z.number().nullable().optional(),
+  /** Additive (Phase 4): first hwmon fan*_input RPM. Absent/null when no fan sensor (incl. darwin). */
+  fanRpm: z.number().nullable().optional(),
 });
 export type TempSample = z.infer<typeof tempSampleSchema>;
+
+/**
+ * Additive (Phase 4): one mounted filesystem from the Go core's statfs
+ * sampling (Linux only). `freeBytes` is unprivileged free (Bfree), so
+ * `usePercent` is 100*(1-free/total), guarded against a zero total.
+ */
+export const diskSampleSchema = z.object({
+  path: z.string(),
+  usePercent: z.number().nullable(),
+  totalBytes: z.number(),
+  freeBytes: z.number(),
+});
+export type DiskSample = z.infer<typeof diskSampleSchema>;
 
 export const memorySampleSchema = z.object({
   atMs: z.number(),
@@ -124,6 +143,12 @@ export const memorySampleSchema = z.object({
   cpu: cpuSampleSchema.optional(),
   /** Additive and optional: absent on samples recorded before temp existed. */
   temp: tempSampleSchema.optional(),
+  /**
+   * Additive and optional (Phase 4): statfs disks for "/" and
+   * "/mnt/storage" when present (Go Linux core). Null/absent on darwin
+   * and on the TS fallback, which does not statfs.
+   */
+  disks: z.array(diskSampleSchema).nullable().optional(),
 });
 export type MemorySample = z.infer<typeof memorySampleSchema>;
 
@@ -191,6 +216,16 @@ export const processSchema = z.object({
   threadId: z.string().nullable(),
   /** Dev-server port parsed out of argv, when there is one. */
   port: z.number().nullable(),
+  /**
+   * Additive (Phase 4): instantaneous CPU over a short two-snapshot
+   * window (Go Linux core). Null/absent when not sampled (ps fallback,
+   * darwin, second pass failed); never silently the lifetime average.
+   */
+  instantCpuPercent: z.number().nullable().optional(),
+  /** Additive (Phase 4): executable was unlinked while running (/proc exe " (deleted)"). */
+  deletedExe: z.boolean().optional(),
+  /** Additive (Phase 4): first 12 hex of the docker container id from /proc/<pid>/cgroup, when any. */
+  containerIdShort: z.string().nullable().optional(),
 });
 export type ProcessRow = z.infer<typeof processSchema>;
 
@@ -218,6 +253,14 @@ export const consumerSchema = z.object({
   threadId: z.string().nullable(),
   threadTitle: z.string().nullable(),
   port: z.number().nullable(),
+  /**
+   * Additive (Phase 4): sum of member instantaneous CPU percents when at
+   * least one member carried instant data, else null. Lifetime
+   * `cpuPercent` above is unchanged.
+   */
+  instantCpuPercent: z.number().nullable().optional(),
+  /** Additive (Phase 4): true when any member's executable was deleted while running. */
+  deletedExe: z.boolean().optional(),
 });
 export type Consumer = z.infer<typeof consumerSchema>;
 
@@ -361,6 +404,16 @@ export const metricPointSchema = z.object({
   gpuCelsius: z.number().nullable(),
   gpuBusyPercent: z.number().nullable(),
   vcnBusyPercent: z.number().nullable(),
+  /**
+   * Additive (Phase 4) extras from metric_extras (lib/store.ts): present
+   * on raw points, null on rollup points and for samples older than the
+   * 48h extras retention.
+   */
+  ioWaitPercent: z.number().nullable().optional(),
+  avgFreqMHz: z.number().nullable().optional(),
+  fanRpm: z.number().nullable().optional(),
+  diskRootUsePercent: z.number().nullable().optional(),
+  diskStorageUsePercent: z.number().nullable().optional(),
 });
 export type MetricPoint = z.infer<typeof metricPointSchema>;
 

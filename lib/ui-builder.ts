@@ -34,6 +34,44 @@ export const HISTORY_RANGE_OPTIONS: Array<{ label: string; ms: number }> = [
 ];
 export const HISTORY_DEFAULT_RANGE_MS = 21_600_000;
 
+/** Phase 4 attention thresholds: named constants, not magic numbers inline. */
+export const ATTENTION_INSTANT_CPU_PERCENT = 50;
+export const ATTENTION_ORPHAN_AGE_SECONDS = 3600;
+/** Phase 4: consumer sub lines are bounded; the caption is dropped first when over. */
+export const CONSUMER_SUB_MAX_CHARS = 90;
+
+/** Join sub parts with " · ", dropping the caption first, then hard-truncating, past the cap. */
+export function joinConsumerSub(caption: string | null, rest: readonly string[]): string {
+  let parts: string[] = [];
+  if (caption !== null && caption !== "") parts.push(caption);
+  parts.push(...rest);
+  let joined = parts.join(" · ");
+  if (joined.length > CONSUMER_SUB_MAX_CHARS && caption !== null && caption !== "") {
+    parts = [...rest];
+    joined = parts.join(" · ");
+  }
+  if (joined.length > CONSUMER_SUB_MAX_CHARS) {
+    joined = `${joined.slice(0, CONSUMER_SUB_MAX_CHARS - 1).trimEnd()}…`;
+  }
+  return joined;
+}
+
+/** True when a consumer group belongs on the Phase 4 "Needs attention" card. */
+export function consumerNeedsAttention(consumer: Consumer): boolean {
+  if (
+    consumer.instantCpuPercent !== null &&
+    consumer.instantCpuPercent !== undefined &&
+    consumer.instantCpuPercent >= ATTENTION_INSTANT_CPU_PERCENT
+  ) {
+    return true;
+  }
+  if (consumer.parentPid <= 1 && consumer.rootPid > 1 && consumer.ageSeconds > ATTENTION_ORPHAN_AGE_SECONDS) {
+    return true;
+  }
+  if (consumer.deletedExe === true) return true;
+  return false;
+}
+
 export const ATTRIBUTION_TEXT =
   "Per-process figures are resident set size. Shared pages count once per process that maps them, " +
   "so this table sums to more than the machine holds, rank with it, reconcile with the totals above.";
@@ -86,13 +124,19 @@ function consumerRow(consumer: Consumer, max: number, showComposition: boolean |
       : consumer.threadTitle !== null && consumer.threadTitle !== consumer.label
         ? consumer.threadTitle
         : null;
-  const sub = [
-    caption !== null && caption !== "" ? caption : null,
-    consumer.processCount > 1 ? `${consumer.processCount} procs` : null,
-    formatDuration(consumer.ageSeconds * 1000),
-  ]
-    .filter((part): part is string => part !== null)
-    .join(" · ");
+  // Phase 4 telemetry after the caption, in order: CPU (instant when
+  // sampled, else lifetime avg when >0), port, orphan, then count/age.
+  const rest: string[] = [];
+  if (consumer.instantCpuPercent !== null && consumer.instantCpuPercent !== undefined) {
+    rest.push(`CPU ${consumer.instantCpuPercent.toFixed(1)}%`);
+  } else if (consumer.cpuPercent > 0) {
+    rest.push(`CPU ${consumer.cpuPercent.toFixed(1)}% avg`);
+  }
+  if (consumer.port !== null) rest.push(`port ${consumer.port}`);
+  if (consumer.parentPid <= 1 && consumer.rootPid > 1) rest.push("orphan");
+  if (consumer.processCount > 1) rest.push(`${consumer.processCount} procs`);
+  rest.push(formatDuration(consumer.ageSeconds * 1000));
+  const sub = joinConsumerSub(caption, rest);
   return {
     kind: "rows",
     rows: [
@@ -162,23 +206,45 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           .filter((point) => point.headroomBytes !== null)
           .map((point) => ({ atMs: point.atMs, headroomBytes: point.headroomBytes ?? 0 }));
 
-  const historyChildren: UiNode[] = [
+  const historyMetrics: UiNode[] = [
+    { kind: "metric", label: "Used", value: formatPercent(usedFraction, 1), tone },
+    { kind: "metric", label: "Headroom", value: formatBytes(sample.headroomBytes), tone },
     {
-      kind: "row",
-      children: [
-        { kind: "metric", label: "Used", value: formatPercent(usedFraction, 1), tone },
-        { kind: "metric", label: "Headroom", value: formatBytes(sample.headroomBytes), tone },
-        {
-          kind: "metric",
-          label: "Compressed",
-          value: formatBytes(sample.compressedBytes),
-          ...(sample.compressionRatio > 1
-            ? { note: `${sample.compressionRatio.toFixed(1)}x squeeze` }
-            : {}),
-        },
-      ],
+      kind: "metric",
+      label: "Compressed",
+      value: formatBytes(sample.compressedBytes),
+      ...(sample.compressionRatio > 1
+        ? { note: `${sample.compressionRatio.toFixed(1)}x squeeze` }
+        : {}),
     },
   ];
+  // Phase 4 host extras, only when the sample carries them (Go Linux core).
+  if (sample.cpu?.ioWaitPercent !== null && sample.cpu?.ioWaitPercent !== undefined) {
+    historyMetrics.push({
+      kind: "metric",
+      label: "IO wait",
+      value: `${sample.cpu.ioWaitPercent.toFixed(1)}%`,
+      tone: "neutral",
+    });
+  }
+  const rootDisk = sample.disks?.find((disk) => disk.path === "/");
+  if (rootDisk !== undefined && rootDisk.usePercent !== null) {
+    historyMetrics.push({
+      kind: "metric",
+      label: "Disk /",
+      value: `${rootDisk.usePercent.toFixed(1)}%`,
+      tone: "neutral",
+    });
+  }
+  if (sample.cpu?.avgFreqMHz !== null && sample.cpu?.avgFreqMHz !== undefined) {
+    historyMetrics.push({
+      kind: "metric",
+      label: "CPU freq",
+      value: `${Math.round(sample.cpu.avgFreqMHz)} MHz`,
+      tone: "neutral",
+    });
+  }
+  const historyChildren: UiNode[] = [{ kind: "row", children: historyMetrics }];
   const headerTexts: string[] = [];
   if (rangeMs !== HISTORY_DEFAULT_RANGE_MS && input.historyMeta != null) {
     headerTexts.push(formatResolution(input.historyMeta.resolutionMs, input.historyMeta.source));
@@ -360,6 +426,18 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
         tone: "info" as const,
       })),
     });
+  }
+
+  const attentionConsumers = input.consumers.filter(consumerNeedsAttention);
+  if (attentionConsumers.length > 0) {
+    children.push(
+      consumersRowsNode(
+        "Needs attention",
+        "hot, orphaned, or deleted exe",
+        attentionConsumers,
+        "Nothing needs attention.",
+      ),
+    );
   }
 
   children.push(

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -31,20 +32,29 @@ const (
 )
 
 type ProcessRow struct {
-	PID          int         `json:"pid"`
-	PPID         int         `json:"ppid"`
-	RSSBytes     int64       `json:"rssBytes"`
-	AgeSeconds   float64     `json:"ageSeconds"`
-	CPUPercent   float64     `json:"cpuPercent"`
-	User         string      `json:"user"`
-	Command      string      `json:"command"`
-	Name         string      `json:"name"`
-	Kind         ProcessKind `json:"kind"`
-	ThreadID     *string     `json:"threadId"`
-	Port         *int        `json:"port"`
+	PID            int         `json:"pid"`
+	PPID           int         `json:"ppid"`
+	RSSBytes       int64       `json:"rssBytes"`
+	AgeSeconds     float64     `json:"ageSeconds"`
+	CPUPercent     float64     `json:"cpuPercent"`
+	User           string      `json:"user"`
+	Command        string      `json:"command"`
+	Name           string      `json:"name"`
+	Kind           ProcessKind `json:"kind"`
+	ThreadID       *string     `json:"threadId"`
+	Port           *int        `json:"port"`
 	DisposableKind bool        `json:"killableKind"`
-	Protected    bool        `json:"protected"`
-	Refusal      *string     `json:"refusal"`
+	Protected      bool        `json:"protected"`
+	Refusal        *string     `json:"refusal"`
+	// Phase 4: instantaneous CPU over the two-snapshot /proc window.
+	// Nil when not sampled (ps fallback, darwin, pid vanished between
+	// passes); never silently the lifetime CPUPercent above.
+	InstantCPUPercent *float64 `json:"instantCpuPercent"`
+	// Phase 4 (Linux live only): first 12 hex of the docker container id
+	// from /proc/<pid>/cgroup, when resolvable.
+	ContainerIDShort *string `json:"containerIdShort,omitempty"`
+	// Phase 4 (Linux live only): /proc/<pid>/exe target ends " (deleted)".
+	DeletedExe bool `json:"deletedExe,omitempty"`
 }
 
 // disposableKinds mirrors lib/relieve.ts: the only kinds a
@@ -404,6 +414,125 @@ func parsePs(r io.Reader) ([]ProcessRow, error) {
 	return rows, nil
 }
 
+// --- Phase 4: instantaneous CPU + container/deleted-exe correlation ---
+
+// procTicksPerSec matches the tick rate the lifetime CPU calculation in
+// readOneProc has always used (USER_HZ is 100 on linux/amd64/arm64; the
+// Go stdlib exposes no sysconf(_SC_CLK_TCK), so instant and lifetime
+// share this one constant rather than inventing a second derivation).
+const procTicksPerSec = 100.0
+
+// instantCpuWindow is the bounded extra latency one live classify spawn
+// pays for a real instantaneous reading: a 250 ms sleep between two
+// stat-only /proc snapshots, inside this one invocation.
+const instantCpuWindow = 250 * time.Millisecond
+
+// instantCpuSleep is a var so tests can shrink the window.
+var instantCpuSleep = time.Sleep
+
+var (
+	dockerSlashContainerRe = regexp.MustCompile(`docker[/-]([0-9a-f]{64})`)
+	dockerScopeContainerRe = regexp.MustCompile(`docker-([0-9a-f]{64})\.scope`)
+)
+
+// parseContainerIDShort returns the first 12 hex chars of the first
+// docker container id found in /proc/<pid>/cgroup text, trying the
+// systemd scope form and the docker[/-] form per line. Pure.
+func parseContainerIDShort(cgroupText string) *string {
+	for _, line := range strings.Split(cgroupText, "\n") {
+		for _, re := range []*regexp.Regexp{dockerScopeContainerRe, dockerSlashContainerRe} {
+			if m := re.FindStringSubmatch(line); m != nil && len(m[1]) >= 12 {
+				short := m[1][:12]
+				return &short
+			}
+		}
+	}
+	return nil
+}
+
+// isDeletedExeTarget reports whether an exe symlink target carries the
+// kernel's " (deleted)" suffix (binary unlinked while running). Pure.
+func isDeletedExeTarget(target string) bool {
+	return strings.HasSuffix(target, " (deleted)")
+}
+
+// parseProcTicks extracts utime+stime (fields 14/15) from /proc stat text.
+func parseProcTicks(statStr string) (int64, bool) {
+	closeIdx := strings.LastIndex(statStr, ")")
+	if closeIdx < 0 {
+		return 0, false
+	}
+	tail := strings.Fields(statStr[closeIdx+1:])
+	if len(tail) <= 12 {
+		return 0, false
+	}
+	utime, err1 := strconv.ParseInt(tail[11], 10, 64)
+	stime, err2 := strconv.ParseInt(tail[12], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, false
+	}
+	return utime + stime, true
+}
+
+// instantCpuPercentFromTicks is the pure instant math: percent of one
+// core over elapsedSeconds. Nil for a non-positive window or a backwards
+// tick delta (pid reuse); 0 is a real reading for an idle process.
+func instantCpuPercentFromTicks(prevTicks, curTicks int64, elapsedSeconds float64) *float64 {
+	if elapsedSeconds <= 0 || procTicksPerSec <= 0 {
+		return nil
+	}
+	delta := curTicks - prevTicks
+	if delta < 0 {
+		return nil
+	}
+	v := 100 * float64(delta) / (elapsedSeconds * procTicksPerSec)
+	v = float64(int64(v*100+0.5)) / 100
+	return &v
+}
+
+// computeInstantCpuPids maps pids present in both snapshots to their
+// instant percent. Pids missing from either pass are absent (nil at
+// the row level), never filled with the lifetime value.
+func computeInstantCpuPids(first, second map[int]int64, elapsedSeconds float64) map[int]*float64 {
+	out := make(map[int]*float64, len(first))
+	for pid, prevTicks := range first {
+		curTicks, ok := second[pid]
+		if !ok {
+			continue
+		}
+		if v := instantCpuPercentFromTicks(prevTicks, curTicks, elapsedSeconds); v != nil {
+			out[pid] = v
+		}
+	}
+	return out
+}
+
+// snapshotProcTicks reads utime+stime for every numeric pid under root.
+// It returns the ticks plus the scan midpoint time, so elapsed between
+// two scans is midpoint-to-midpoint rather than start-to-start.
+func snapshotProcTicks(root string) (map[int]int64, time.Time) {
+	start := time.Now()
+	ticks := map[int]int64{}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return ticks, start
+	}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		if v, ok := parseProcTicks(string(data)); ok {
+			ticks[pid] = v
+		}
+	}
+	return ticks, start.Add(time.Since(start) / 2)
+}
+
 // --- live /proc reading (Linux only, read-only) ---
 
 func readLiveProc(root string) ([]ProcessRow, error) {
@@ -411,6 +540,16 @@ func readLiveProc(root string) ([]ProcessRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Phase 4 instant CPU: stat-only snapshot, bounded 250 ms window,
+	// second stat-only snapshot. Elapsed is midpoint-to-midpoint. Any
+	// failure here leaves instant nil per row (absent from the map),
+	// never a fabricated lifetime value.
+	firstTicks, firstMid := snapshotProcTicks(root)
+	instantCpuSleep(instantCpuWindow)
+	secondTicks, secondMid := snapshotProcTicks(root)
+	elapsedSeconds := secondMid.Sub(firstMid).Seconds()
+	instants := computeInstantCpuPids(firstTicks, secondTicks, elapsedSeconds)
+
 	pageSize := int64(os.Getpagesize())
 	uptime := readUptime(filepath.Join(root, "uptime"))
 	userCache := map[string]string{}
@@ -423,6 +562,9 @@ func readLiveProc(root string) ([]ProcessRow, error) {
 		dir := filepath.Join(root, e.Name())
 		row, ok := readOneProc(dir, pid, pageSize, uptime, userCache)
 		if ok {
+			if v, has := instants[pid]; has {
+				row.InstantCPUPercent = v
+			}
 			rows = append(rows, row)
 		}
 	}
@@ -482,7 +624,7 @@ func readOneProc(dir string, pid int, pageSize int64, uptime float64, userCache 
 	age := float64(0)
 	if uptime > 0 {
 		// USER_HZ is 100 on linux/amd64; age is approximate by design.
-		age = uptime - float64(startTicks)/100.0
+		age = uptime - float64(startTicks)/procTicksPerSec
 		if age < 0 {
 			age = 0
 		}
@@ -494,7 +636,7 @@ func readOneProc(dir string, pid int, pageSize int64, uptime float64, userCache 
 	if age > 0 && len(tail) > 12 {
 		utime, _ := strconv.ParseInt(tail[11], 10, 64)
 		stime, _ := strconv.ParseInt(tail[12], 10, 64)
-		cpuPercent = (float64(utime+stime) / 100.0) / age * 100
+		cpuPercent = (float64(utime+stime) / procTicksPerSec) / age * 100
 		cpuPercent = float64(int64(cpuPercent*100+0.5)) / 100
 	}
 
@@ -569,6 +711,14 @@ func readOneProc(dir string, pid int, pageSize int64, uptime float64, userCache 
 	row.Kind = classifyKind(command, name)
 	row.ThreadID = parseThreadID(command)
 	row.Port = parsePort(command)
+	// Phase 4 correlation (Linux live only, best-effort reads): container
+	// id from cgroup, deleted-exe flag from the exe symlink target.
+	if cgroupData, err := os.ReadFile(filepath.Join(dir, "cgroup")); err == nil {
+		row.ContainerIDShort = parseContainerIDShort(string(cgroupData))
+	}
+	if exeTarget, err := os.Readlink(filepath.Join(dir, "exe")); err == nil {
+		row.DeletedExe = isDeletedExeTarget(exeTarget)
+	}
 	return row, true
 }
 
