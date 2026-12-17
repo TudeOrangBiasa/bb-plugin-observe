@@ -67,7 +67,23 @@ import {
 import { detectLocalHostId } from "./lib/machine-target";
 import { DashboardHistory } from "./lib/dashboard-history";
 import { applyRelief, buildPlan, type RelieveConfig } from "./lib/relieve";
-import { Store, MIGRATIONS } from "./lib/store";
+import {
+  Store,
+  MIGRATIONS,
+  MONITOR_DOWN_THRESHOLD,
+  MONITOR_ESCALATION_COOLDOWN_MS,
+  MONITOR_ESCALATION_META_KEY,
+  shouldEscalateMonitor,
+} from "./lib/store";
+import { probeOne } from "./lib/probes";
+import {
+  buildPrometheusExposition,
+  prometheusMonitorFrom,
+  prometheusSampleFromMemory,
+  prometheusSampleFromMetricPoint,
+  type PrometheusSample,
+} from "./lib/prometheus";
+import { renderStatusPage } from "./lib/status-page";
 import { cadenceMs, parseLines, parsePorts } from "./lib/policy";
 import {
   ellipsize,
@@ -938,6 +954,7 @@ export default async function plugin(bb: BbPluginApi) {
       thresholds: config.thresholds,
     };
     dashboardHistory.append(hostId, pressure.sample, out.samplingSource);
+    store.recordMetricSample(hostId, pressure.sample);
     return pressure;
   }
 
@@ -1146,6 +1163,39 @@ export default async function plugin(bb: BbPluginApi) {
 
   /* ---------------- the escalation rung ---------------- */
 
+  /**
+   * Spawn one escalation thread in the configured project with a caller-built
+   * prompt. Shared by the memory-pressure escalation below and the Phase 3
+   * monitor-down escalation: the spawn itself (full permission mode, nobody
+   * at the keyboard) is identical, only the title and prompt differ. The
+   * memory path keeps its own pre-spawn gates (actionable plan) and its own
+   * result messages; this helper only owns the threads.spawn call.
+   */
+  async function spawnEscalationThread(
+    config: Config,
+    title: string,
+    prompt: string,
+  ): Promise<{ threadId: string | null; error: string | null }> {
+    try {
+      const thread = await bb.sdk.threads.spawn({
+        projectId: config.escalationProjectId as string,
+        environment: { type: "project-default" },
+        prompt,
+        // Nobody is at the keyboard. A thread that stops on an approval prompt
+        // is worse than no thread at all: the machine stays in trouble and a
+        // parked prompt is the only evidence. The blast radius is bounded by
+        // Ballast's own gate rather than by per-call approvals.
+        permissionMode: "full",
+        title,
+      });
+      return { threadId: thread.id, error: null };
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      bb.log.error(`escalation failed: ${message}`);
+      return { threadId: null, error: message };
+    }
+  }
+
   async function escalate(
     config: Config,
     snap: Snapshot,
@@ -1220,29 +1270,19 @@ export default async function plugin(bb: BbPluginApi) {
       .filter((line) => line !== undefined)
       .join("\n");
 
-    try {
-      const thread = await bb.sdk.threads.spawn({
-        projectId: config.escalationProjectId,
-        environment: { type: "project-default" },
-        prompt,
-        // Nobody is at the keyboard. A thread that stops on an approval prompt
-        // is worse than no thread at all: the machine stays in trouble and a
-        // parked prompt is the only evidence. The blast radius is bounded by
-        // Ballast's own gate rather than by per-call approvals — relieve takes
-        // only ids the plan minted and re-checks them against the live table.
-        permissionMode: "full",
-        title: `Memory pressure — ${formatBytes(snap.pressure.sample.headroomBytes)} headroom`,
-      });
-      return {
-        threadId: thread.id,
-        started: true,
-        message: `Started a thread to work the problem (${formatBytes(plan.safeBytes)} safe to reclaim).`,
-      };
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      bb.log.error(`escalation failed: ${message}`);
-      return { threadId: null, started: false, message: `Could not start a thread: ${message}` };
+    const spawned = await spawnEscalationThread(
+      config,
+      `Memory pressure - ${formatBytes(snap.pressure.sample.headroomBytes)} headroom`,
+      prompt,
+    );
+    if (spawned.threadId === null) {
+      return { threadId: null, started: false, message: `Could not start a thread: ${spawned.error ?? "unknown error"}` };
     }
+    return {
+      threadId: spawned.threadId,
+      started: true,
+      message: `Started a thread to work the problem (${formatBytes(plan.safeBytes)} safe to reclaim).`,
+    };
   }
 
   /* ---------------- overview ---------------- */
@@ -1309,6 +1349,232 @@ export default async function plugin(bb: BbPluginApi) {
       threadId,
     });
   }
+
+  /* ---------------- service monitors (Phase 2) ---------------- */
+
+  /**
+   * Due-probe bookkeeping for the guard loop. Initialized lazily from the
+   * store on the first tick (last probe + interval), then reconciled
+   * against the live monitor list every tick, so RPC upserts, toggles and
+   * deletes take effect on the next guard iteration without any shared
+   * mutable state beyond these two maps. The handlers below also drop a
+   * monitor's entry on write, making it due on the next tick.
+   */
+  const nextProbeDueMs = new Map<number, number>();
+  const probesInFlight = new Set<number>();
+  let probesInitialized = false;
+
+  /**
+   * Probe every monitor that is due, concurrently. Called fire-and-forget
+   * from the guard loop: it never throws into the loop, and a hanging
+   * target is bounded by its own timeout inside `probeOne`, so pressure
+   * sampling is never delayed by a probe. Due probes run under
+   * `Promise.allSettled`, so one target's failure cannot cancel another's.
+   *
+   * Transitions write directly through `store.recordGuardEvent` rather
+   * than the `record()` helper above: `record()` derives the event level
+   * from memory pressure, while a monitor event carries the service
+   * state (warn on down, ok on up) with the current sample's headroom as
+   * context when one is handy.
+   */
+  async function tickProbes(pressure: Pressure | null): Promise<void> {
+    const now = Date.now();
+    if (!probesInitialized) {
+      probesInitialized = true;
+      for (const monitor of store.listMonitors()) {
+        if (!monitor.enabled) continue;
+        const last = store.recentProbeResults(monitor.id, 1)[0];
+        nextProbeDueMs.set(monitor.id, (last?.atMs ?? now) + monitor.intervalSec * 1000);
+      }
+    }
+    const enabled = store.listMonitors().filter((monitor) => monitor.enabled);
+    const liveIds = new Set(enabled.map((monitor) => monitor.id));
+    for (const id of [...nextProbeDueMs.keys()]) {
+      if (!liveIds.has(id)) nextProbeDueMs.delete(id);
+    }
+    const due = enabled.filter(
+      (monitor) => now >= (nextProbeDueMs.get(monitor.id) ?? 0) && !probesInFlight.has(monitor.id),
+    );
+    if (due.length === 0) return;
+    for (const monitor of due) nextProbeDueMs.set(monitor.id, now + monitor.intervalSec * 1000);
+
+    await Promise.allSettled(
+      due.map(async (monitor) => {
+        probesInFlight.add(monitor.id);
+        try {
+          const atMs = Date.now();
+          const outcome = await probeOne(monitor);
+          const recorded = store.recordProbeResult(monitor.id, {
+            atMs,
+            ok: outcome.ok,
+            statusCode: outcome.statusCode,
+            latencyMs: outcome.latencyMs,
+            error: outcome.error,
+          });
+          if (recorded.transitionedDown || recorded.transitionedUp) {
+            const context = pressure ?? lastPressure;
+            const down = recorded.transitionedDown;
+            const statusText =
+              outcome.statusCode !== null
+                ? `status ${outcome.statusCode}`
+                : (outcome.error ?? "probe failed");
+            store.recordGuardEvent({
+              atMs: Date.now(),
+              level: down ? "warn" : "ok",
+              headroomBytes: context?.sample.headroomBytes ?? 0,
+              usedFraction: context !== null && context !== undefined ? usedFraction(context.sample) : 0,
+              action: down ? "monitor-down" : "monitor-up",
+              detail: down
+                ? `Service ${monitor.name} (${monitor.url}) is down: ${recorded.consecutiveFailures} consecutive failures, ${statusText}, last latency ${outcome.latencyMs}ms`
+                : `Service ${monitor.name} (${monitor.url}) is up again: ${statusText}, latency ${outcome.latencyMs}ms`,
+              bytesFreed: 0,
+              threadId: null,
+            });
+            bb.realtime.publish(CHANNEL_PRESSURE, {
+              at: Date.now(),
+              reason: down ? "monitor-down" : "monitor-up",
+            });
+            if (down) bb.log.warn(`monitor down: ${monitor.name} (${monitor.url})`);
+            else bb.log.info(`monitor up: ${monitor.name} (${monitor.url})`);
+
+            // Phase 3: a down transition escalates to an agent thread through
+            // the same spawn path as memory pressure, but with its own
+            // cooldown meta so a flapping monitor cannot spam threads, and
+            // only when escalation is enabled and a project is configured
+            // (shouldEscalateMonitor is the pure, tested decision seam).
+            if (down) {
+              const config = await readConfig();
+              const nowMs = Date.now();
+              const lastMonitorEscalationMs = store.getMeta<number>(MONITOR_ESCALATION_META_KEY);
+              if (
+                shouldEscalateMonitor({
+                  transitionedDown: true,
+                  agentEscalation: config.agentEscalation,
+                  escalationProjectId: config.escalationProjectId,
+                  lastMonitorEscalationMs,
+                  nowMs,
+                  cooldownMs: MONITOR_ESCALATION_COOLDOWN_MS,
+                })
+              ) {
+                // Consume the cooldown before spawning, exactly like the
+                // memory rung consumes its own, so a failed spawn cannot be
+                // retried in a hot loop by the next flap.
+                store.setMeta(MONITOR_ESCALATION_META_KEY, nowMs);
+                const prompt = [
+                  `A monitored service just transitioned to down on this machine.`,
+                  ``,
+                  `Monitor: ${monitor.name}`,
+                  `URL: ${monitor.url}`,
+                  `Failures: ${recorded.consecutiveFailures} consecutive probe failures`,
+                  `Last probe: ${statusText}, latency ${outcome.latencyMs}ms`,
+                  ``,
+                  `**Work autonomously and finish in one turn. Do not ask the user anything.**`,
+                  `Nobody is waiting at the keyboard - this thread was started by Ballast's guard because`,
+                  `the probe failed ${MONITOR_DOWN_THRESHOLD} times in a row. A question here does not`,
+                  `get answered; it just leaves a down service and a parked thread.`,
+                  ``,
+                  `Work in this order:`,
+                  `1. Re-check the URL yourself (for example with curl) to confirm it is still failing`,
+                  `   and note the status or error.`,
+                  `2. Look for the service on this machine: what listens on its port, whether its process`,
+                  `   is running, and any obvious recent log line explaining the failure.`,
+                  `3. Fix it only when the cause and the fix are both obvious and safe (for example a`,
+                  `   crashed local service that this machine clearly owns). Otherwise stop and say so.`,
+                  `4. Do not use ballast_relieve or kill processes for this: this is a service outage,`,
+                  `   not memory pressure, and Ballast's relief boundary does not apply here.`,
+                  ``,
+                  `Finish with a short summary: what you found, what you did or deliberately did not do,`,
+                  `and what a human should decide later. Then stop - do not poll or wait.`,
+                ].join("\n");
+                const spawned = await spawnEscalationThread(
+                  config,
+                  `Service down - ${monitor.name}`,
+                  prompt,
+                );
+                store.recordGuardEvent({
+                  atMs: Date.now(),
+                  level: "warn",
+                  headroomBytes: context?.sample.headroomBytes ?? 0,
+                  usedFraction:
+                    context !== null && context !== undefined ? usedFraction(context.sample) : 0,
+                  action: spawned.threadId !== null ? "escalated" : "suppressed",
+                  detail:
+                    spawned.threadId !== null
+                      ? `Monitor escalation thread started for ${monitor.name} (${monitor.url}): ${statusText}`
+                      : `Monitor escalation suppressed for ${monitor.name}: could not start a thread (${spawned.error ?? "unknown error"})`,
+                  bytesFreed: 0,
+                  threadId: spawned.threadId,
+                });
+              }
+            }
+          }
+        } catch (cause) {
+          bb.log.warn(
+            `probe ${monitor.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+          );
+        } finally {
+          probesInFlight.delete(monitor.id);
+        }
+      }),
+    );
+  }
+
+  /* ---------------- Prometheus export + status page (Phase 3) ---------------- */
+
+  /**
+   * Current exposition string: live sample when the guard has one in
+   * memory (the only path carrying usedBytes), else the newest stored
+   * metric row, else no sample gauges. Monitors always come from the
+   * store composition, so HTTP and CLI can never disagree.
+   */
+  function currentExposition(): string {
+    let sample: PrometheusSample | null = null;
+    if (lastPressure !== null) {
+      sample = prometheusSampleFromMemory(lastPressure.sample);
+    } else {
+      const stored = store.latestMetricSample("local");
+      if (stored !== null) sample = prometheusSampleFromMetricPoint(stored);
+    }
+    const monitors = store.monitorsWithUptime().map(prometheusMonitorFrom);
+    return buildPrometheusExposition(sample, monitors);
+  }
+
+  /**
+   * HTTP surface (SDK: bb.http.route, mounted at
+   * /api/v1/plugins/<id>/http/<path>):
+   * - GET /metrics: Prometheus text exposition 0.0.4. Token auth, the SDK
+   *   mode for non-browser clients: a Prometheus scrape config passes the
+   *   per-plugin token (`bb plugin token <id>`) as the x-bb-plugin-token
+   *   header (or ?token=). Local-browser auth would reject a scraper that
+   *   sends no app Origin.
+   * - GET /status: minimal read-only HTML status page for humans in the
+   *   local BB app, so it keeps the SDK default "local" auth.
+   * Both are read-only renders of store state; neither triggers a sample
+   * or a probe.
+   */
+  bb.http.route(
+    "GET",
+    "/metrics",
+    () =>
+      new Response(currentExposition(), {
+        headers: {
+          "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      }),
+    { auth: "token" },
+  );
+
+  bb.http.route("GET", "/status", () =>
+    new Response(renderStatusPage(store.monitorsWithUptime(), Date.now()), {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+      },
+    }),
+  );
 
   /* ---------------- RPC ---------------- */
 
@@ -1422,6 +1688,34 @@ export default async function plugin(bb: BbPluginApi) {
         samplingSource: dashboardHistory.samplingSource("local") ?? lastLocalSamplingSource,
       };
     },
+    // Persisted multi-range series, read-only: never triggers a sample, so
+    // polling it cannot move a rate cursor. Range/target bounds are enforced
+    // by metricsHistoryInputSchema; the store clamps again defensively.
+    metricsHistory: async (input) => {
+      const target = await resolveRpcTarget(input.machine);
+      const machineKey = target.kind === "remote" ? target.hostId : "local";
+      return store.metricsHistory(machineKey, input.rangeMs, input.targetPoints ?? 400);
+    },
+    // Service monitors (Phase 2): local-host probes only. These handlers
+    // deliberately take no machine input and always read/write this
+    // machine's store; the panel shows a read-only notice instead of
+    // actions when a remote machine is selected.
+    monitorsList: async () => ({ monitors: store.monitorsWithUptime() }),
+    monitorsUpsert: async (input) => {
+      const monitor = store.upsertMonitor(input);
+      nextProbeDueMs.delete(monitor.id);
+      return { monitor };
+    },
+    monitorsDelete: async ({ id }) => {
+      const deleted = store.deleteMonitor(id);
+      nextProbeDueMs.delete(id);
+      return { deleted };
+    },
+    monitorsToggle: async ({ id, enabled }) => {
+      const monitor = store.setMonitorEnabled(id, enabled);
+      nextProbeDueMs.delete(id);
+      return { monitor };
+    },
     async plan({ force }) {
       const config = await readConfig();
       if (cachedPlan !== null && force !== true && Date.now() - cachedPlan.builtAtMs < 15_000) {
@@ -1481,6 +1775,16 @@ export default async function plugin(bb: BbPluginApi) {
           if (signal.aborted) break;
           level = pressure.level;
           store.recordSample(pressure.sample);
+          store.recordMetricSample("local", pressure.sample);
+
+          // Service probes (Phase 2): fire-and-forget, so a slow or
+          // hanging target can never delay the pressure sampling above.
+          // Each probe is bounded by its monitor's own timeout, due
+          // probes run concurrently, and failures are logged inside the
+          // tick rather than thrown into this loop.
+          void tickProbes(pressure).catch((cause: unknown) =>
+            bb.log.warn(`probes: ${cause instanceof Error ? cause.message : String(cause)}`),
+          );
 
           // A level change has to survive one more sample before it counts.
           //
@@ -1783,6 +2087,11 @@ export default async function plugin(bb: BbPluginApi) {
       },
       { name: "log", summary: "What the guard has done", usage: "bb ballast log [--limit 20] [--json]" },
       { name: "restore", summary: "Undo a concurrency throttle", usage: "bb ballast restore" },
+      {
+        name: "export-metrics",
+        summary: "Print the Prometheus text exposition (same payload as GET /metrics)",
+        usage: "bb ballast export-metrics",
+      },
     ],
     async run(argv) {
       const args = argv.filter((value) => value !== "");
@@ -1953,8 +2262,15 @@ export default async function plugin(bb: BbPluginApi) {
             : { exitCode: 1, stderr: `${result.message}\n` };
         }
 
+        case "export-metrics": {
+          // Same builder and same store reads as GET /metrics (Phase 3):
+          // the CLI form needs no plugin token and no HTTP server, so an
+          // operator can pipe it anywhere a scrape target cannot reach.
+          return ok(currentExposition());
+        }
+
         default:
-          return { exitCode: 1, stderr: `Unknown command "${command}". Try: status, top, plan, relieve, log, restore.\n` };
+          return { exitCode: 1, stderr: `Unknown command "${command}". Try: status, top, plan, relieve, log, restore, export-metrics.\n` };
       }
     },
   });

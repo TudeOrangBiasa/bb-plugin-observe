@@ -1,3 +1,7 @@
+import { useEffect, useState } from "react";
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { formatBytes, formatPercent, formatRate } from "@/lib/format";
@@ -12,7 +16,8 @@ import {
   toneTrack,
   type Tone,
 } from "@/lib/ui";
-import type { HistoryPoint, Pressure } from "@/lib/contract";
+import type { HistoryPoint, MetricPoint, Pressure } from "@/lib/contract";
+import type { rpcContract } from "../server";
 
 /** A thin magnitude bar for a table row. One hue: it encodes size, not identity. */
 export function SizeBar({
@@ -52,7 +57,7 @@ export function StatTile({
       <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
         {label}
       </div>
-      <div className={cn("mt-0.5 truncate text-lg font-semibold tabular-nums", toneText[tone])}>
+      <div className={cn("mt-0.5 truncate text-xl font-semibold tabular-nums", toneText[tone])}>
         {value}
       </div>
       {hint === undefined ? null : (
@@ -143,8 +148,9 @@ function CompositionBar({ pressure }: { pressure: Pressure }) {
 }
 
 /**
- * The header band: one hero number, the composition, and the four figures that
- * decide whether the number matters.
+ * The header band, as a card hero: one giant used figure on the left, the
+ * metric tiles (headroom, compressed, swap, paging, temps) on the right,
+ * then the composition bar and the signals line inside the same card.
  */
 export function PressureBand({ pressure }: { pressure: Pressure }) {
   const { sample } = pressure;
@@ -155,12 +161,21 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
     cpu?.usedPercent !== null && cpu?.usedPercent !== undefined
       ? `CPU ${cpu.usedPercent.toFixed(1)}%${cpu.load1 !== null && cpu.load1 !== undefined ? ` · load ${cpu.load1.toFixed(2)}` : ""}`
       : "CPU --";
+  const temp = sample.temp;
+  const tempTone = (celsius: number): Tone => (celsius >= 80 ? "critical" : celsius >= 65 ? "warn" : "neutral");
+  const gpuHint =
+    temp?.vcnBusyPercent !== null && temp?.vcnBusyPercent !== undefined
+      ? `VCN ${temp.vcnBusyPercent}%`
+      : temp?.gpuBusyPercent !== null && temp?.gpuBusyPercent !== undefined
+        ? `GPU busy ${temp.gpuBusyPercent}%`
+        : undefined;
 
   return (
-    <div className="border-b border-border bg-card/40 px-4 py-3 md:px-5">
-      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
+    <div className="shrink-0 px-4 pt-3 md:px-5">
+      <Card className="p-4">
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
         <div className="flex items-baseline gap-3">
-          <span className={cn("text-3xl font-semibold tabular-nums leading-none", toneText[tone])}>
+          <span className={cn("text-4xl font-semibold tabular-nums leading-none", toneText[tone])}>
             {formatPercent(used, 1)}
           </span>
           <div className="min-w-0">
@@ -174,7 +189,7 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
           </div>
         </div>
 
-        <div className="grid shrink-0 grid-cols-2 gap-x-6 gap-y-1 sm:grid-cols-4">
+        <div className="grid shrink-0 grid-cols-2 gap-x-6 gap-y-1 sm:grid-cols-3 lg:grid-cols-6">
           <StatTile
             label="Headroom"
             value={formatBytes(sample.headroomBytes)}
@@ -197,6 +212,22 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
             tone={sample.swapInRate > 0 ? "warn" : "neutral"}
             hint={sample.swapInRate > 0 ? "reading memory off disk" : "not paging"}
           />
+          {temp?.cpuCelsius !== null && temp?.cpuCelsius !== undefined ? (
+            <StatTile
+              label="CPU temp"
+              value={`${temp.cpuCelsius.toFixed(1)}°C`}
+              tone={tempTone(temp.cpuCelsius)}
+              hint={temp.source ?? undefined}
+            />
+          ) : null}
+          {temp?.gpuCelsius !== null && temp?.gpuCelsius !== undefined ? (
+            <StatTile
+              label="GPU temp"
+              value={`${temp.gpuCelsius.toFixed(1)}°C`}
+              tone={tempTone(temp.gpuCelsius)}
+              hint={gpuHint}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -217,6 +248,7 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
       ) : (
         <p className="mt-2 text-xs text-muted-foreground">{pressure.reason}</p>
       )}
+      </Card>
     </div>
   );
 }
@@ -228,28 +260,126 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
  * against, and because a line that falls toward zero reads as danger without
  * needing a legend to explain which direction is bad.
  */
+const HISTORY_RANGES: Array<{ label: string; ms: number }> = [
+  { label: "1h", ms: 3_600_000 },
+  { label: "6h", ms: 21_600_000 },
+  { label: "24h", ms: 86_400_000 },
+  { label: "7d", ms: 604_800_000 },
+];
+const HISTORY_DEFAULT_RANGE_MS = 21_600_000;
+
+function formatResolution(resolutionMs: number, source: "raw" | "rollup" | "merged"): string {
+  if (source === "merged") return `${Math.max(1, Math.round(resolutionMs / 60_000))}m rollups + raw tail`;
+  if (source === "rollup") return `${Math.max(1, Math.round(resolutionMs / 60_000))}m rollups`;
+  return resolutionMs < 60_000
+    ? `${Math.max(1, Math.round(resolutionMs / 1000))}s buckets`
+    : `${Math.round(resolutionMs / 60_000)}m buckets`;
+}
+
 export function HistoryChart({
   history,
   pressure,
+  machineId = "local",
 }: {
   history: readonly HistoryPoint[];
   pressure: Pressure;
+  machineId?: string;
 }) {
-  if (history.length < 2) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [rangeMs, setRangeMs] = useState(HISTORY_DEFAULT_RANGE_MS);
+  const [metrics, setMetrics] = useState<MetricPoint[] | null>(null);
+  const [metricsMeta, setMetricsMeta] = useState<{
+    resolutionMs: number;
+    source: "raw" | "rollup" | "merged";
+  } | null>(null);
+
+  useEffect(() => {
+    setMetrics(null);
+    setMetricsMeta(null);
+  }, [machineId]);
+
+  useEffect(() => {
+    if (rangeMs === HISTORY_DEFAULT_RANGE_MS) return;
+    let cancelled = false;
+    rpc
+      .call(
+        "metricsHistory",
+        machineId === "local" ? { rangeMs, targetPoints: 400 } : { machine: machineId, rangeMs, targetPoints: 400 },
+      )
+      .then(
+        (next) => {
+          if (cancelled) return;
+          setMetrics(next.points);
+          setMetricsMeta({ resolutionMs: next.resolutionMs, source: next.source });
+        },
+        () => {
+          if (!cancelled) {
+            setMetrics([]);
+            setMetricsMeta(null);
+          }
+        },
+      );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, machineId, rangeMs]);
+
+  const rangeButtons = (
+    <span className="inline-flex items-center gap-1" role="group" aria-label="History range">
+      {HISTORY_RANGES.map((range) => (
+        <Button
+          key={range.label}
+          type="button"
+          size="sm"
+          variant={rangeMs === range.ms ? "secondary" : "ghost"}
+          aria-pressed={rangeMs === range.ms}
+          onClick={() => setRangeMs(range.ms)}
+        >
+          {range.label}
+        </Button>
+      ))}
+    </span>
+  );
+
+  // The default 6h view is exactly the overview history, as before. Any other
+  // range swaps in the persisted metric series, keeping only headroom points.
+  const metricHistory: HistoryPoint[] =
+    rangeMs !== HISTORY_DEFAULT_RANGE_MS && metrics !== null
+      ? metrics
+          .filter((point) => point.headroomBytes !== null)
+          .map((point) => ({
+            atMs: point.atMs,
+            usedBytes: 0,
+            headroomBytes: point.headroomBytes ?? 0,
+            swapUsedBytes: point.swapUsedBytes ?? 0,
+            compressedBytes: point.compressedBytes ?? 0,
+          }))
+      : [];
+  const chartHistory = rangeMs === HISTORY_DEFAULT_RANGE_MS ? history : metricHistory;
+
+  if (chartHistory.length < 2) {
     return (
-      <div className="flex h-24 items-center justify-center text-xs text-muted-foreground">
-        Collecting history…
+      <div className="px-4 pt-3 md:px-5">
+        <Card className="p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-medium">Headroom over time</h2>
+            {rangeButtons}
+          </div>
+          <div className="flex h-24 items-center justify-center text-xs text-muted-foreground">
+            Collecting history…
+          </div>
+        </Card>
       </div>
     );
   }
   const tone = levelTone(pressure.level);
   const width = 600;
   const height = 96;
-  const max = Math.max(...history.map((point) => point.headroomBytes), 1);
-  const firstAt = history[0].atMs;
-  const span = Math.max(1, history[history.length - 1].atMs - firstAt);
+  const max = Math.max(...chartHistory.map((point) => point.headroomBytes), 1);
+  const firstAt = chartHistory[0].atMs;
+  const span = Math.max(1, chartHistory[chartHistory.length - 1].atMs - firstAt);
 
-  const points = history.map((point) => {
+  const points = chartHistory.map((point) => {
     const x = ((point.atMs - firstAt) / span) * width;
     const y = height - (point.headroomBytes / max) * height;
     return `${x.toFixed(1)},${y.toFixed(1)}`;
@@ -257,11 +387,20 @@ export function HistoryChart({
   const area = `0,${height} ${points.join(" ")} ${width},${height}`;
 
   return (
-    <div className="px-4 pb-3 md:px-5">
-      <div className="flex items-baseline justify-between">
+    <div className="px-4 pt-3 md:px-5">
+      <Card className="p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-medium">Headroom over time</h2>
-        <span className="text-xs text-muted-foreground">
-          peak {formatBytes(max)} · {Math.round(span / 60_000)} minutes
+        <span className="inline-flex flex-wrap items-center gap-2">
+          {metricsMeta !== null && rangeMs !== HISTORY_DEFAULT_RANGE_MS ? (
+            <span className="text-xs text-muted-foreground">
+              {formatResolution(metricsMeta.resolutionMs, metricsMeta.source)}
+            </span>
+          ) : null}
+          {rangeButtons}
+          <span className="text-xs tabular-nums text-muted-foreground">
+            peak {formatBytes(max)} · {Math.round(span / 60_000)} minutes
+          </span>
         </span>
       </div>
       <svg
@@ -283,6 +422,7 @@ export function HistoryChart({
           vectorEffect="non-scaling-stroke"
         />
       </svg>
+      </Card>
     </div>
   );
 }

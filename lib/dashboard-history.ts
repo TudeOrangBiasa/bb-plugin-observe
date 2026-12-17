@@ -5,7 +5,7 @@
  * Appended by server.ts readPressure / readPressureRemote on every fresh
  * sample; the panel polls the `history` RPC, it does not add timers here.
  */
-import type { DashboardPoint, MemorySample, SamplingSource } from "./contract";
+import type { DashboardPoint, MemorySample, MetricPoint, SamplingSource } from "./contract";
 
 export const HISTORY_LIMIT = 120;
 
@@ -18,6 +18,24 @@ export function dashboardPointFromSample(sample: MemorySample): DashboardPoint {
     load1: sample.cpu?.load1 ?? null,
     tempCelsius: sample.temp?.cpuCelsius ?? null,
     thermalPressure: sample.temp?.thermalPressure ?? null,
+    gpuTempCelsius: sample.temp?.gpuCelsius ?? null,
+    gpuBusyPercent: sample.temp?.gpuBusyPercent ?? null,
+    vcnBusyPercent: sample.temp?.vcnBusyPercent ?? null,
+  };
+}
+
+/** Project a persisted metric point onto the dashboard sparkline shape. */
+export function dashboardPointFromMetricPoint(point: MetricPoint): DashboardPoint {
+  return {
+    atMs: point.atMs,
+    cpuUsedPercent: point.cpuUsedPercent,
+    memUsedPercent: point.memUsedPercent ?? 0,
+    load1: point.load1,
+    tempCelsius: point.cpuCelsius,
+    thermalPressure: null,
+    gpuTempCelsius: point.gpuCelsius,
+    gpuBusyPercent: point.gpuBusyPercent,
+    vcnBusyPercent: point.vcnBusyPercent,
   };
 }
 

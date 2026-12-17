@@ -7,12 +7,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { HistoryChart, PressureBand, StatTile } from "@/components/meter";
 import { AttributionNote, ConsumerList, EmptyState, KindBand } from "@/components/consumers";
 import { Dashboard } from "@/components/dashboard";
 import { ReliefPanel } from "@/components/relief-panel";
+import { ServicesPanel } from "@/components/services-panel";
 import { SettingsPanel } from "@/components/settings-panel";
 import { publishRailReading, railIcon } from "@/components/rail-icon";
 import { formatAgo, formatBytes, formatPercent } from "@/lib/format";
@@ -79,15 +81,42 @@ function useOverview(machineId: string) {
 /* panel                                                               */
 /* ------------------------------------------------------------------ */
 
-type Tab = "overview" | "threads" | "relief" | "log" | "settings";
+type Tab = "overview" | "threads" | "services" | "relief" | "log" | "settings";
 
 const TABS: Array<{ id: Tab; label: string; icon: string }> = [
   { id: "overview", label: "Overview", icon: "LayoutDashboard" },
   { id: "threads", label: "Threads", icon: "MessageSquare" },
+  { id: "services", label: "Services", icon: "Globe" },
   { id: "relief", label: "Relief", icon: "Wind" },
   { id: "log", label: "Activity", icon: "ScrollText" },
   { id: "settings", label: "Settings", icon: "Settings" },
 ];
+
+/**
+ * How many local service monitors are currently down, for the Services tab
+ * badge. Monitors are local-host probes, so this is fetched regardless of
+ * the machine the panel is viewing; the Services tab itself explains the
+ * read-only state for remote machines.
+ */
+function useMonitorDownCount(): number {
+  const rpc = useRpc<typeof rpcContract>();
+  const [count, setCount] = useState(0);
+  const load = useCallback(() => {
+    rpc.call("monitorsList", {}).then(
+      (result) => setCount(result.monitors.filter((view) => view.state === "down").length),
+      () => {},
+    );
+  }, [rpc]);
+  useEffect(() => {
+    load();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    }, OVERVIEW_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [load]);
+  useRealtime("pressure", load);
+  return count;
+}
 
 function GuardBanner({
   overview,
@@ -115,19 +144,31 @@ function GuardBanner({
 function ActivityLog({ overview }: { overview: Overview }) {
   if (overview.events.length === 0) {
     return (
-      <EmptyState
-        icon="ScrollText"
-        title="The guard has not had to do anything"
-        body="Every threshold crossing and every automatic action lands here, with the numbers that triggered it."
-      />
+      <div className="px-4 pt-3 md:px-5">
+        <Card className="p-4">
+          <EmptyState
+            icon="ScrollText"
+            title="The guard has not had to do anything"
+            body="Every threshold crossing and every automatic action lands here, with the numbers that triggered it."
+          />
+        </Card>
+      </div>
     );
   }
   return (
-    <ul className="divide-y divide-border">
-      {overview.events.map((event) => {
-        const tone = levelTone(event.level);
-        return (
-          <li key={event.id} className="flex items-start gap-3 px-4 py-2 md:px-5">
+    <div className="px-4 pt-3 md:px-5">
+      <Card className="p-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 className="text-sm font-medium">Activity</h2>
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {overview.events.length} events
+          </span>
+        </div>
+        <ul className="mt-1 divide-y divide-border">
+          {overview.events.map((event) => {
+            const tone = levelTone(event.level);
+            return (
+              <li key={event.id} className="flex items-start gap-3 py-2">
             <Icon
               name={levelIcon(event.level)}
               className={cn("mt-0.5 size-4 shrink-0", toneText[tone])}
@@ -145,11 +186,13 @@ function ActivityLog({ overview }: { overview: Overview }) {
                 {formatPercent(event.usedFraction, 1)} used
                 {event.bytesFreed > 0 ? ` · ${formatBytes(event.bytesFreed)} released` : ""}
               </p>
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
+    </div>
   );
 }
 
@@ -160,6 +203,7 @@ function BallastPage() {
   ]);
   const [selectedMachineId, setSelectedMachineId] = useState<string>("local");
   const { data, error, reload } = useOverview(selectedMachineId);
+  const downMonitors = useMonitorDownCount();
   const [tab, setTab] = useState<Tab>("overview");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [result, setResult] = useState<ReliefResult | null>(null);
@@ -279,8 +323,16 @@ function BallastPage() {
             <Icon name={entry.icon} className="size-3.5" />
             {entry.label}
             {entry.id === "relief" && plan !== null && plan.safeBytes > 0 ? (
-              <span className="ml-0.5 rounded-full bg-primary/15 px-1.5 text-[10px] text-primary">
+              <span className="ml-0.5 rounded-full bg-primary/15 px-1.5 text-[10px] tabular-nums text-primary">
                 {formatBytes(plan.safeBytes)}
+              </span>
+            ) : null}
+            {entry.id === "services" && downMonitors > 0 ? (
+              <span
+                className="ml-0.5 rounded-full bg-destructive/15 px-1.5 text-[10px] tabular-nums text-destructive"
+                title={`${downMonitors} monitor${downMonitors === 1 ? "" : "s"} down`}
+              >
+                {downMonitors}
               </span>
             ) : null}
           </button>
@@ -290,7 +342,7 @@ function BallastPage() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {tab === "overview" ? (
           <>
-            <HistoryChart history={data.history} pressure={pressure} />
+            <HistoryChart history={data.history} pressure={pressure} machineId={selectedMachineId} />
             <Dashboard machineId={selectedMachineId} pressure={pressure} />
             <KindBand byKind={data.byKind} total={consumerTotal} />
             <ConsumerList
@@ -305,11 +357,15 @@ function BallastPage() {
 
         {tab === "threads" ? (
           data.threads.length === 0 ? (
-            <EmptyState
-              icon="MessageSquare"
-              title="No BB thread is holding memory"
-              body="Processes are matched to threads by their worktree path and argv. Nothing running right now belongs to a thread."
-            />
+            <div className="px-4 pt-3 md:px-5">
+              <Card className="p-4">
+                <EmptyState
+                  icon="MessageSquare"
+                  title="No BB thread is holding memory"
+                  body="Processes are matched to threads by their worktree path and argv. Nothing running right now belongs to a thread."
+                />
+              </Card>
+            </div>
           ) : (
             <>
               <ConsumerList
@@ -326,13 +382,15 @@ function BallastPage() {
 
         {tab === "relief" ? (
           isRemote ? (
-            <div className="px-4 py-6 md:px-5">
-              <p className="max-w-md text-sm text-muted-foreground">
-                Relief acts only on this machine. The consumers above are from{" "}
-                {data.machineName ?? "another machine"} (read-only via bb.host), so there is no
-                local relief plan to run against them. Switch back to This machine to free memory
-                here.
-              </p>
+            <div className="px-4 pt-3 md:px-5">
+              <Card className="p-4">
+                <p className="max-w-md text-sm text-muted-foreground">
+                  Relief acts only on this machine. The consumers above are from{" "}
+                  {data.machineName ?? "another machine"} (read-only via bb.host), so there is no
+                  local relief plan to run against them. Switch back to This machine to free memory
+                  here.
+                </p>
+              </Card>
             </div>
           ) : (
             <ReliefPanel
@@ -343,6 +401,10 @@ function BallastPage() {
               onRefresh={refreshPlan}
             />
           )
+        ) : null}
+
+        {tab === "services" ? (
+          <ServicesPanel isRemote={isRemote} machineName={data.machineName} />
         ) : null}
 
         {tab === "log" ? <ActivityLog overview={data} /> : null}
@@ -440,7 +502,7 @@ function HomepageMemory() {
   const used = sample.totalBytes > 0 ? sample.usedBytes / sample.totalBytes : 0;
 
   return (
-    <div className="rounded-lg border border-border bg-card px-3 py-2.5">
+    <Card className="px-3 py-2.5">
       <div className="flex items-center gap-3">
         <Icon name={levelIcon(pressure.level)} className={cn("size-5 shrink-0", toneText[tone])} />
         <div className="min-w-0 flex-1">
@@ -463,7 +525,7 @@ function HomepageMemory() {
           style={{ width: `${Math.min(100, used * 100)}%` }}
         />
       </div>
-    </div>
+    </Card>
   );
 }
 

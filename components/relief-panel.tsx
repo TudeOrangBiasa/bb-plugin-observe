@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
@@ -36,8 +37,8 @@ function RiskGroup({
   const total = candidates.reduce((sum, row) => sum + row.bytes, 0);
 
   return (
-    <section className={cn("rounded-lg border bg-card", toneBorder[tone])}>
-      <header className="flex items-baseline justify-between gap-3 border-b border-border px-3 py-2">
+    <Card className={cn("overflow-hidden p-0", toneBorder[tone])}>
+      <header className="flex items-baseline justify-between gap-3 border-b border-border px-4 py-3">
         <div className="min-w-0">
           <h3 className={cn("text-sm font-medium", toneText[tone])}>{title}</h3>
           <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
@@ -48,7 +49,7 @@ function RiskGroup({
       </header>
       <ul className="divide-y divide-border">
         {candidates.map((candidate) => (
-          <li key={candidate.id} className="flex items-start gap-2.5 px-3 py-2">
+          <li key={candidate.id} className="flex items-start gap-2.5 px-4 py-2">
             {onToggle === undefined ? (
               <Icon name="Lock" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
             ) : (
@@ -70,7 +71,29 @@ function RiskGroup({
           </li>
         ))}
       </ul>
-    </section>
+    </Card>
+  );
+}
+
+/** Metric tiles for the plan totals, matching the Overview StatTile language. */
+function PlanSummary({ plan }: { plan: Plan }) {
+  const tiles = [
+    { label: "Safe to free", value: formatBytes(plan.safeBytes) },
+    { label: "Disruptive", value: formatBytes(plan.disruptiveBytes) },
+  ];
+  return (
+    <Card className="p-4">
+      <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+        {tiles.map((tile) => (
+          <div key={tile.label} className="min-w-0">
+            <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+              {tile.label}
+            </div>
+            <div className="mt-0.5 truncate text-2xl font-semibold tabular-nums">{tile.value}</div>
+          </div>
+        ))}
+      </div>
+    </Card>
   );
 }
 
@@ -136,6 +159,7 @@ export function ReliefPanel({
 
   return (
     <div className="space-y-3 px-4 py-4 md:px-5">
+      <PlanSummary plan={plan} />
       <RiskGroup
         risk="safe"
         title="Safe"
@@ -189,7 +213,7 @@ export function ReliefPanel({
       </div>
 
       {result === null ? null : (
-        <div className="rounded-lg border border-border bg-card px-3 py-2">
+        <Card className="p-4">
           <p className="text-sm">
             {result.dryRun ? "Dry run" : "Applied"}: {result.succeeded} succeeded, {result.failed}{" "}
             failed, {formatBytes(result.bytesFreed)}{" "}
@@ -203,11 +227,11 @@ export function ReliefPanel({
                   className={cn("size-3.5 shrink-0", item.ok ? toneText.good : toneText.warn)}
                 />
                 <span className="truncate">{item.label}</span>
-                <span className="truncate text-muted-foreground">— {item.detail}</span>
+                <span className="truncate text-muted-foreground">· {item.detail}</span>
               </li>
             ))}
           </ul>
-        </div>
+        </Card>
       )}
     </div>
   );
