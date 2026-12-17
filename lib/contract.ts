@@ -23,6 +23,47 @@ export type PressureLevel = (typeof PRESSURE_LEVELS)[number];
  * swap and 6 GB of compressed pages. The fields below are the ones that decide
  * whether the next allocation costs a pointer bump or a page-in from disk.
  */
+/**
+ * Aggregate CPU counters from the first `cpu` line of /proc/stat
+ * (Linux only; darwin reports percents via `top` and leaves this null).
+ * Emitted on every Linux sample so the shim can store them and pass the
+ * previous reading back on the next call: percents are deltas between
+ * consecutive per-call spawns, never converter state in the binary.
+ */
+export const cpuCountersSchema = z.object({
+  user: z.number(),
+  nice: z.number(),
+  system: z.number(),
+  idle: z.number(),
+  iowait: z.number(),
+  irq: z.number(),
+  softirq: z.number(),
+  steal: z.number(),
+});
+export type CpuCounters = z.infer<typeof cpuCountersSchema>;
+
+/**
+ * Whole-machine CPU usage for one sample. Percent fields are numbers
+ * rounded to 1 decimal, or null when not computable on this call (no
+ * previous counters on the Linux delta path, backwards counters, or a
+ * missing/unparseable `top` on darwin). `cpu` itself is OPTIONAL on the
+ * sample so stored history rows and old payloads without it still
+ * validate. Linux formulas: userPercent includes nice, systemPercent
+ * is system+irq+softirq+steal, iowait counts as idle-side.
+ */
+export const cpuSampleSchema = z.object({
+  usedPercent: z.number().nullable(),
+  userPercent: z.number().nullable(),
+  systemPercent: z.number().nullable(),
+  idlePercent: z.number().nullable(),
+  load1: z.number().nullable(),
+  load5: z.number().nullable(),
+  load15: z.number().nullable(),
+  cores: z.number().nullable(),
+  counters: cpuCountersSchema.nullable().optional(),
+});
+export type CpuSample = z.infer<typeof cpuSampleSchema>;
+
 export const memorySampleSchema = z.object({
   atMs: z.number(),
   totalBytes: z.number(),
@@ -59,6 +100,8 @@ export const memorySampleSchema = z.object({
    * Null on platforms without it.
    */
   kernelPressure: z.enum(["normal", "warn", "critical"]).nullable(),
+  /** Additive and optional: absent on samples recorded before CPU existed. */
+  cpu: cpuSampleSchema.optional(),
 });
 export type MemorySample = z.infer<typeof memorySampleSchema>;
 
@@ -257,6 +300,10 @@ export const historyPointSchema = z.object({
 });
 export type HistoryPoint = z.infer<typeof historyPointSchema>;
 
+/** Which core produced a sample: local linux Go/TS, or remote darwin Go/TS via bb.host. */
+export const samplingSourceSchema = z.enum(["go-linux", "ts-linux", "go-darwin", "ts-darwin"]);
+export type SamplingSource = z.infer<typeof samplingSourceSchema>;
+
 export const overviewSchema = z.object({
   pressure: pressureSchema,
   consumers: z.array(consumerSchema),
@@ -269,8 +316,31 @@ export const overviewSchema = z.object({
   /** True when agent escalation is on but no project has been chosen yet. */
   escalationUnconfigured: z.boolean(),
   hostname: z.string(),
+  /**
+   * Machine this overview describes: "local" or an enrolled host id.
+   * Optional for tolerance of older payloads; the panel ships with the
+   * server that emits it. Remote overviews carry plan:null (relief is
+   * local-only) plus empty local history/events.
+   */
+  machine: z.string().optional(),
+  machineName: z.string().optional(),
+  samplingSource: samplingSourceSchema.optional(),
 });
 export type Overview = z.infer<typeof overviewSchema>;
+
+/**
+ * One entry in the panel machine switcher. The local entry is always
+ * first with id "local"; enrolled hosts follow, connected or not, with
+ * `reachable` reflecting the SDK host status at list time.
+ */
+export const machineRefSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  local: z.boolean(),
+  reachable: z.boolean().optional(),
+  status: z.string().optional(),
+});
+export type MachineRef = z.infer<typeof machineRefSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Settings                                                            */
@@ -322,12 +392,21 @@ export type ProjectRef = z.infer<typeof projectRefSchema>;
 /* RPC                                                                 */
 /* ------------------------------------------------------------------ */
 
+/** Panel machine selector input: machine omitted (or "local") means this machine. */
+export const machineInputSchema = z
+  .object({ machine: z.string().optional() })
+  .strict();
+
 export const rpcShape = {
   config: { input: z.null(), output: configSchema },
   configSet: { input: configPatchSchema, output: configSchema },
   projects: { input: z.null(), output: z.object({ projects: z.array(projectRefSchema) }) },
-  overview: { input: z.null(), output: overviewSchema },
-  pressure: { input: z.null(), output: pressureSchema },
+  machines: {
+    input: z.null(),
+    output: z.object({ machines: z.array(machineRefSchema) }),
+  },
+  overview: { input: machineInputSchema.optional(), output: overviewSchema },
+  pressure: { input: machineInputSchema.optional(), output: pressureSchema },
   plan: {
     input: z.object({ force: z.boolean().optional() }).strict(),
     output: planSchema,

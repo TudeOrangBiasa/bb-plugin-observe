@@ -150,6 +150,11 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
   const { sample } = pressure;
   const tone = levelTone(pressure.level);
   const used = sample.totalBytes > 0 ? sample.usedBytes / sample.totalBytes : 0;
+  const cpu = sample.cpu;
+  const cpuText =
+    cpu?.usedPercent !== null && cpu?.usedPercent !== undefined
+      ? `CPU ${cpu.usedPercent.toFixed(1)}%${cpu.load1 !== null && cpu.load1 !== undefined ? ` · load ${cpu.load1.toFixed(2)}` : ""}`
+      : "CPU --";
 
   return (
     <div className="border-b border-border bg-card/40 px-4 py-3 md:px-5">
@@ -164,7 +169,7 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
               <LevelPill pressure={pressure} />
             </div>
             <div className="truncate text-xs text-muted-foreground">
-              {formatBytes(sample.totalBytes)} physical memory
+              {formatBytes(sample.totalBytes)} physical memory · {cpuText}
             </div>
           </div>
         </div>

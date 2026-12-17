@@ -89,6 +89,19 @@ func runSample(args []string) error {
 	prevSwapIn := fs.Int64("prev-swapin-pages", -1, "previous pswpin pages (-1 = none)")
 	prevSwapOut := fs.Int64("prev-swapout-pages", -1, "previous pswapout pages (-1 = none)")
 	prevElapsedMs := fs.Int64("prev-elapsed-ms", 0, "elapsed ms since previous swap counters")
+	// Optional previous CPU counters (linux delta path, cpu.go): eight
+	// space-separated /proc/stat counters plus an elapsed window. The
+	// window falls back to --prev-elapsed-ms when --prev-cpu-elapsed-ms
+	// is unset, so a shim can reuse the swap triple. Darwin ignores both.
+	prevCpu := fs.String("prev-cpu", "", "previous cpu counters: \"user nice system idle iowait irq softirq steal\"")
+	prevCpuElapsedMs := fs.Int64("prev-cpu-elapsed-ms", 0, "elapsed ms since previous cpu counters (falls back to --prev-elapsed-ms)")
+	statPath := fs.String("stat", "/proc/stat", "path to stat (aggregate cpu line)")
+	// Darwin cpu fixtures: --top-file text is parsed for the second CPU
+	// usage line; --darwin-loadavg-file / --darwin-cores-file mirror
+	// `sysctl -n vm.loadavg` / `sysctl -n hw.logicalcpu` output.
+	topFile := fs.String("top-file", "", "darwin `top -l 2 -s 1 -n 0` text file (cpu percents)")
+	darwinLoadavgFile := fs.String("darwin-loadavg-file", "", "darwin vm.loadavg text file: \"{ 1.23 4.56 7.89 }\"")
+	darwinCoresFile := fs.String("darwin-cores-file", "", "darwin hw.logicalcpu text file")
 	// Optional threshold overrides; defaults mirror pressure.ts DEFAULT_THRESHOLDS.
 	watchPct := fs.Float64("watch-percent", 75, "watch percent")
 	warnPct := fs.Float64("warn-percent", 85, "warn percent")
@@ -117,6 +130,18 @@ func runSample(args []string) error {
 		prev = &swapCursor{swapInPages: *prevSwapIn, swapOutPages: *prevSwapOut, pageSize: 4096, atMs: 0}
 	}
 	useDarwin := runtime.GOOS == "darwin" || *vmstatFile != "" || *sysctlFile != ""
+	// CPU cursor (linux only; darwin ignores prevCpu entirely).
+	var prevCpuCounters *CpuCounters
+	if *prevCpu != "" {
+		if parsed, ok := parsePrevCpu(*prevCpu); ok {
+			prevCpuCounters = parsed
+		}
+	}
+	cpuElapsedMs := *prevCpuElapsedMs
+	if cpuElapsedMs <= 0 {
+		cpuElapsedMs = *prevElapsedMs
+	}
+	liveDarwin := runtime.GOOS == "darwin" && *vmstatFile == "" && *sysctlFile == ""
 	var sample MemorySample
 	var darwinCursor *swapCursor
 	if useDarwin {
@@ -131,6 +156,34 @@ func runSample(args []string) error {
 		s, cur = buildSampleDarwin(vmStatText, sysctlText, prev, *prevElapsedMs, time.Now().UnixMilli())
 		sample = s
 		darwinCursor = &cur
+		// CPU on darwin: fixture texts when named, live tools only on a
+		// real darwin host (never exec top in fixture mode). `top -l 2`
+		// costs about 1s; see cpu.go. Failures degrade to null percents.
+		topText := ""
+		if *topFile != "" {
+			if b, rerr := os.ReadFile(*topFile); rerr == nil {
+				topText = string(b)
+			}
+		} else if liveDarwin {
+			topText = execDarwinTool("/usr/bin/top", 6*time.Second, "-l", "2", "-s", "1", "-n", "0")
+		}
+		loadText := ""
+		if *darwinLoadavgFile != "" {
+			if b, rerr := os.ReadFile(*darwinLoadavgFile); rerr == nil {
+				loadText = string(b)
+			}
+		} else if liveDarwin {
+			loadText = execDarwinTool("/usr/sbin/sysctl", 5*time.Second, "-n", "vm.loadavg")
+		}
+		coresText := ""
+		if *darwinCoresFile != "" {
+			if b, rerr := os.ReadFile(*darwinCoresFile); rerr == nil {
+				coresText = string(b)
+			}
+		} else if liveDarwin {
+			coresText = execDarwinTool("/usr/sbin/sysctl", 5*time.Second, "-n", "hw.logicalcpu")
+		}
+		sample.Cpu = buildDarwinCpu(topText, loadText, coresText)
 	} else {
 		data, err := os.ReadFile(*meminfoPath)
 		if err != nil {
@@ -150,12 +203,25 @@ func runSample(args []string) error {
 			sample.SwapInRate = rateBytesPerSec(curIn, *prevSwapIn, *prevElapsedMs, 4096)
 			sample.SwapOutRate = rateBytesPerSec(curOut, *prevSwapOut, *prevElapsedMs, 4096)
 		}
+		// CPU counters now; loadavg (read below) mirrors into cpu loads.
+		var curCpu *CpuCounters
+		if statData, serr := os.ReadFile(*statPath); serr == nil {
+			if parsed, ok := parseProcStatCpu(string(statData)); ok {
+				curCpu = parsed
+			}
+		}
+		sample.Cpu = buildLinuxCpu(curCpu, prevCpuCounters, cpuElapsedMs, nil, runtime.NumCPU())
 	}
 	pressure := evaluatePressure(sample, thresholds)
 	var load *LoadAvg
 	if !useDarwin {
 		if loadData, err := os.ReadFile(*loadavgPath); err == nil {
 			load = parseLoadavg(string(loadData))
+		}
+		if load != nil && sample.Cpu != nil {
+			// loadavg object stays as-is; cpu.load1/5/15 mirror it.
+			sample.Cpu.Load1, sample.Cpu.Load5, sample.Cpu.Load15 =
+				rawFloatPtr(load.Load1), rawFloatPtr(load.Load5), rawFloatPtr(load.Load15)
 		}
 	}
 	out := sampleOutput{

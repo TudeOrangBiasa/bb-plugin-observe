@@ -9,12 +9,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  cpuPercentsFromCounters,
   parseKernelPressure,
   parseMeminfo,
+  parseProcStatCpu,
   parseSwapUsage,
+  parseTopCpu,
+  parseVmLoadavg,
   parseVmStat,
   swapCounters,
 } from "../lib/memory.ts";
+import { formatCpuCounters } from "../lib/gocore.ts";
+import { memorySampleSchema } from "../lib/contract.ts";
 
 const VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                    11887.
@@ -83,6 +89,75 @@ test("parseKernelPressure maps the sysctl ladder, and refuses to guess", () => {
   assert.equal(parseKernelPressure("kern.memorystatus_vm_pressure_level: 4"), "critical");
   assert.equal(parseKernelPressure(""), null);
   assert.equal(parseKernelPressure("unknown oid"), null);
+});
+
+test("linux cpu percents are the /proc/stat delta with iowait idle-side", () => {
+  const current = parseProcStatCpu(`cpu  1100 150 600 8600 250 75 75 150 0 0
+cpu0 550 75 300 4300 125 37 37 75 0 0
+`);
+  assert.deepEqual(current, {
+    user: 1100, nice: 150, system: 600, idle: 8600, iowait: 250, irq: 75, softirq: 75, steal: 150,
+  });
+  const previous = { user: 1000, nice: 100, system: 500, idle: 8000, iowait: 200, irq: 50, softirq: 50, steal: 100 };
+  // Deltas: user 100 + nice 50 = 150; system 100 + irq/softirq/steal 100 = 200;
+  // idle 600 + iowait 50 = 650; total 1000.
+  assert.deepEqual(cpuPercentsFromCounters(current, previous, 1000), {
+    usedPercent: 35.0, userPercent: 15.0, systemPercent: 20.0, idlePercent: 65.0,
+  });
+  // No previous counters: nulls, same rule as the Go delta path.
+  assert.deepEqual(cpuPercentsFromCounters(current, null, 1000), {
+    usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null,
+  });
+  assert.deepEqual(cpuPercentsFromCounters(current, undefined, 1000).usedPercent, null);
+  assert.deepEqual(cpuPercentsFromCounters(current, previous, 0).usedPercent, null);
+  // Backwards counter (reboot / stale cursor): nulls, never a spike.
+  assert.deepEqual(cpuPercentsFromCounters(current, { ...previous, user: 5000 }, 1000).usedPercent, null);
+  // The --prev-cpu wire form the shim passes to the Go binary and host entry.
+  assert.equal(formatCpuCounters(previous), "1000 100 500 8000 200 50 50 100");
+});
+
+test("parseTopCpu takes the second CPU usage line of top -l 2", () => {
+  const text = `Load Avg: 1.24, 2.34, 3.45
+CPU usage: 90.00% user, 5.00% sys, 5.00% idle
+PhysMem: 8192M used
+Load Avg: 1.24, 2.34, 3.45
+CPU usage: 12.34% user, 29.66% sys, 58.01% idle
+PhysMem: 8200M used
+`;
+  assert.deepEqual(parseTopCpu(text), {
+    usedPercent: 42.0, userPercent: 12.3, systemPercent: 29.7, idlePercent: 58.0,
+  });
+  assert.deepEqual(parseTopCpu("CPU usage: 10.00% user, 10.00% sys, 80.00% idle\n"), {
+    usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null,
+  });
+  assert.deepEqual(parseVmLoadavg("{ 1.23 4.56 7.89 }"), { load1: 1.23, load5: 4.56, load15: 7.89 });
+  assert.deepEqual(parseVmLoadavg(""), { load1: null, load5: null, load15: null });
+});
+
+test("memorySampleSchema accepts old payloads without cpu and new ones with it", () => {
+  const base = {
+    atMs: 1, totalBytes: 10, freeBytes: 1, appBytes: 2, wiredBytes: 1, compressedBytes: 1,
+    cachedFileBytes: 1, purgeableBytes: 0, headroomBytes: 3, usedBytes: 4, swapTotalBytes: 0,
+    swapUsedBytes: 0, swapInRate: 0, swapOutRate: 0, compressionRatio: 1, kernelPressure: null,
+  };
+  assert.equal(memorySampleSchema.safeParse(base).success, true);
+  const withCpu = {
+    ...base,
+    cpu: {
+      usedPercent: 42.0, userPercent: 12.3, systemPercent: 29.7, idlePercent: 58.0,
+      load1: 1.23, load5: null, load15: null, cores: 8, counters: null,
+    },
+  };
+  assert.equal(memorySampleSchema.safeParse(withCpu).success, true);
+  const withCounters = {
+    ...base,
+    cpu: {
+      usedPercent: null, userPercent: null, systemPercent: null, idlePercent: null,
+      load1: 0.5, load5: 0.4, load15: 0.3, cores: 4,
+      counters: { user: 1, nice: 2, system: 3, idle: 4, iowait: 5, irq: 6, softirq: 7, steal: 8 },
+    },
+  };
+  assert.equal(memorySampleSchema.safeParse(withCounters).success, true);
 });
 
 test("parseMeminfo converts kB to bytes", () => {
