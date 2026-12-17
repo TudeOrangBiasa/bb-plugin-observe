@@ -47,7 +47,7 @@ export type UiNode =
   | { kind: "divider" }
   | {
       kind: "chart";
-      chartKind: "area" | "line" | "bar";
+      chartKind: "area" | "line" | "bar" | "pie" | "donut";
       labels: string[];
       series: Array<{ name: string; values: Array<number | null> }>;
       unit?: string;
@@ -155,7 +155,7 @@ const dividerNodeSchema = z.object({ kind: z.literal("divider") }).strict();
 const chartNodeSchema = z
   .object({
     kind: z.literal("chart"),
-    chartKind: z.enum(["area", "line", "bar"]),
+    chartKind: z.enum(["area", "line", "bar", "pie", "donut"]),
     labels: z.array(shortText).max(SPEC_MAX_SERIES_POINTS),
     series: z
       .array(

@@ -14,7 +14,7 @@ import { useId, useMemo, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { formatPercent } from "@/lib/format";
+import { formatBytes, formatPercent } from "@/lib/format";
 import { toneBorder, toneFill, toneText, type Tone } from "@/lib/ui";
 import { StatTile } from "@/components/meter";
 import {
@@ -195,6 +195,84 @@ type ChartNode = Extract<UiNode, { kind: "chart" }>;
 function ChartView({ node }: { node: ChartNode }) {
   const first = node.series[0];
   const ariaLabel = `${first?.name ?? "Chart"}${node.unit !== undefined ? ` (${node.unit})` : ""}: ${node.labels[0] ?? ""} to ${node.labels[node.labels.length - 1] ?? ""}`;
+  if (node.chartKind === "pie" || node.chartKind === "donut") {
+    const entry = node.series[0];
+    const values = node.labels.map((_, index) => entry?.values[index] ?? null);
+    const total = values.reduce<number>((sum, value) => sum + (value !== null && value > 0 ? value : 0), 0);
+    if (entry === undefined || total <= 0) {
+      return <div className="flex h-16 items-center justify-center text-xs text-muted-foreground">collecting</div>;
+    }
+    const totalSafe: number = total;
+    const cx = 60;
+    const cy = 60;
+    const r = 54;
+    const ir = node.chartKind === "donut" ? 32 : 0;
+    const pt = (angle: number, radius: number): [number, number] => [
+      cx + radius * Math.cos(angle),
+      cy + radius * Math.sin(angle),
+    ];
+    let angle = -Math.PI / 2;
+    const slices = values.map((value, index) => {
+      const v = value !== null && value > 0 ? value : 0;
+      const a0 = angle;
+      const a1 = angle + (v / totalSafe) * Math.PI * 2;
+      angle = a1;
+      if (v <= 0) return null;
+      const large = a1 - a0 > Math.PI ? 1 : 0;
+      const [ox0, oy0] = pt(a0, r);
+      const [ox1, oy1] = pt(a1, r);
+      const tone = SERIES_TONES[index % SERIES_TONES.length];
+      let d: string;
+      if (ir === 0) {
+        d = `M ${cx},${cy} L ${ox0},${oy0} A ${r},${r} 0 ${large} 1 ${ox1},${oy1} Z`;
+      } else {
+        const [ix0, iy0] = pt(a0, ir);
+        const [ix1, iy1] = pt(a1, ir);
+        d = `M ${ox0},${oy0} A ${r},${r} 0 ${large} 1 ${ox1},${oy1} L ${ix1},${iy1} A ${ir},${ir} 0 ${large} 0 ${ix0},${iy0} Z`;
+      }
+      return (
+        <path
+          key={`${node.labels[index]}-${index}`}
+          d={d}
+          fill="currentColor"
+          className={cn(tone === "neutral" ? "text-muted-foreground" : toneText[tone], "opacity-80")}
+        >
+          <title>
+            {node.labels[index]}: {node.unit === "bytes" ? formatBytes(v) : v} ({((v / totalSafe) * 100).toFixed(1)}%)
+          </title>
+        </path>
+      );
+    });
+    const totalLabel = node.unit === "bytes" ? formatBytes(totalSafe) : `${totalSafe}`;
+    return (
+      <div>
+        <svg viewBox="0 0 120 120" className="mx-auto h-44 w-full" role="img" aria-label={ariaLabel}>
+          {slices}
+          {node.chartKind === "donut" ? (
+            <text x={cx} y={cy + 4} textAnchor="middle" fontSize={11} fill="currentColor" className="font-semibold text-foreground">
+              {totalLabel}
+            </text>
+          ) : null}
+        </svg>
+        <div className="mt-1 flex flex-wrap justify-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+          {values.map((value, index) =>
+            value !== null && value > 0 ? (
+              <span key={`legend-${index}`} className="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-2 rounded-[2px]",
+                    toneFill[SERIES_TONES[index % SERIES_TONES.length]],
+                  )}
+                />
+                {node.labels[index]} {node.unit === "bytes" ? formatBytes(value) : value} ({((value / totalSafe) * 100).toFixed(0)}%)
+              </span>
+            ) : null,
+          )}
+        </div>
+      </div>
+    );
+  }
   if (node.chartKind === "bar") {
     // Phase 5: gradient fills and threshold lines intentionally do not
     // apply to bars; per-bar tone fills (existing opacity classes) stay.
@@ -219,12 +297,11 @@ function ChartView({ node }: { node: ChartNode }) {
       </div>
     );
   }
-  // Phase 5 axis labels: up to 5 evenly spaced node.labels under the
-  // plot. The viewBox grows by a 16-unit label strip; the plot keeps its
-  // CHART_HEIGHT so scaling of the series is unchanged. First label is
-  // start-anchored and last is end-anchored so text cannot overflow.
+  // Axis labels and threshold legends render as HTML around the SVG, not
+  // as SVG <text>: with preserveAspectRatio="none" the viewBox is stretched
+  // to panel width, which distorted SVG text horizontally into overlap.
+  // HTML text keeps natural proportions at any panel width.
   const showAxisLabels = node.axisLabels === true && node.labels.length > 0;
-  const viewHeight = showAxisLabels ? CHART_HEIGHT + 16 : CHART_HEIGHT;
   const axisIndices: number[] = [];
   if (showAxisLabels) {
     const count = node.labels.length;
@@ -243,54 +320,81 @@ function ChartView({ node }: { node: ChartNode }) {
   const domainSpan = Math.max(1e-9, domainHi - domainLo);
   const thresholdY = (value: number): number =>
     Math.min(CHART_HEIGHT, Math.max(0, CHART_HEIGHT - ((value - domainLo) / domainSpan) * (CHART_HEIGHT - 4) - 2));
+  const visibleThresholds = (node.thresholds ?? []).filter(
+    (threshold) => Number.isFinite(threshold.value) && threshold.value >= domainLo && threshold.value <= domainHi,
+  );
   return (
-    <svg
-      viewBox={`0 0 ${CHART_WIDTH} ${viewHeight}`}
-      preserveAspectRatio="none"
-      className={showAxisLabels ? "h-[7rem] w-full" : "h-24 w-full"}
-      role="img"
-      aria-label={ariaLabel}
-    >
-      {node.series.map((entry, seriesIndex) => (
-        <AreaLines
-          key={entry.name}
-          values={entry.values}
-          tone={node.tone ?? SERIES_TONES[seriesIndex % SERIES_TONES.length]}
-          width={CHART_WIDTH}
-          height={CHART_HEIGHT}
-          min={0}
-          max={Math.max(...entry.values.filter((value): value is number => value !== null), 1)}
-          filled={node.chartKind === "area"}
-          smooth={node.smooth === true}
-          gradient={node.gradient === true}
-        />
-      ))}
-      {(node.thresholds ?? []).map((threshold, thresholdIndex) => {
-        if (!Number.isFinite(threshold.value) || threshold.value < domainLo || threshold.value > domainHi) return null;
-        const y = thresholdY(threshold.value);
-        const strokeClass = toneStrokeClass(threshold.tone ?? "warn");
-        return (
-          <g key={`threshold-${thresholdIndex}`}>
-            <line x1={0} x2={CHART_WIDTH} y1={y} y2={y} stroke="currentColor" strokeWidth={1} strokeDasharray="4 4" vectorEffect="non-scaling-stroke" className={strokeClass} />
-            {threshold.label !== undefined && threshold.label !== "" ? (
-              <text x={CHART_WIDTH - 2} y={y >= 12 ? y - 3 : y + 11} fontSize={10} textAnchor="end" fill="currentColor" className={strokeClass}>
-                {threshold.label}
-              </text>
-            ) : null}
-          </g>
-        );
-      })}
-      {axisIndices.map((index) => {
-        const label = node.labels[index];
-        const x = node.labels.length < 2 ? 0 : (index / (node.labels.length - 1)) * CHART_WIDTH;
-        const anchor = index === 0 ? "start" : index === node.labels.length - 1 ? "end" : "middle";
-        return (
-          <text key={`axis-${index}`} x={x} y={CHART_HEIGHT + 12} fontSize={10} textAnchor={anchor} fill="currentColor" className="text-muted-foreground">
-            {label}
-          </text>
-        );
-      })}
-    </svg>
+    <div>
+      {visibleThresholds.length > 0 ? (
+        <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]">
+          {visibleThresholds.map((threshold, thresholdIndex) => (
+            <span
+              key={`legend-${thresholdIndex}`}
+              className={cn("inline-flex items-center gap-1.5 font-medium", toneStrokeClass(threshold.tone ?? "warn"))}
+            >
+              <span aria-hidden className="inline-block h-0 w-4 border-t border-dashed" style={{ borderColor: "currentColor" }} />
+              {threshold.label !== undefined && threshold.label !== "" ? `${threshold.label} ` : ""}
+              {node.unit === "bytes" ? formatBytes(threshold.value) : threshold.value}
+            </span>
+          ))}
+        </div>
+      ) : null}
+      <svg
+        viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
+        preserveAspectRatio="none"
+        className={showAxisLabels ? "h-44 w-full" : "h-36 w-full"}
+        role="img"
+        aria-label={ariaLabel}
+      >
+        {node.series.map((entry, seriesIndex) => (
+          <AreaLines
+            key={entry.name}
+            values={entry.values}
+            tone={node.tone ?? SERIES_TONES[seriesIndex % SERIES_TONES.length]}
+            width={CHART_WIDTH}
+            height={CHART_HEIGHT}
+            min={0}
+            max={Math.max(...entry.values.filter((value): value is number => value !== null), 1)}
+            filled={node.chartKind === "area"}
+            smooth={node.smooth === true}
+            gradient={node.gradient === true}
+          />
+        ))}
+        {visibleThresholds.map((threshold, thresholdIndex) => {
+          const y = thresholdY(threshold.value);
+          const strokeClass = toneStrokeClass(threshold.tone ?? "warn");
+          return (
+            <line
+              key={`threshold-${thresholdIndex}`}
+              x1={0}
+              x2={CHART_WIDTH}
+              y1={y}
+              y2={y}
+              stroke="currentColor"
+              strokeWidth={1}
+              strokeDasharray="4 4"
+              vectorEffect="non-scaling-stroke"
+              className={strokeClass}
+            />
+          );
+        })}
+      </svg>
+      {showAxisLabels && axisIndices.length > 0 ? (
+        <div className="mt-1 flex text-[11px] tabular-nums text-muted-foreground" aria-hidden>
+          {axisIndices.map((index, position) => (
+            <span
+              key={`axis-${index}`}
+              className={cn(
+                "min-w-0 flex-1 truncate",
+                position === 0 ? "text-left" : position === axisIndices.length - 1 ? "text-right" : "text-center",
+              )}
+            >
+              {node.labels[index]}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -309,12 +413,12 @@ function SparklineView({ node }: { node: SparklineNode }) {
         <span className={cn("text-xs font-semibold tabular-nums", toneText[tone])}>{latest}</span>
       </div>
       {node.values.length < 2 ? (
-        <div className="mt-1 flex h-16 items-center justify-center text-xs text-muted-foreground">collecting</div>
+        <div className="mt-1 flex h-20 items-center justify-center text-xs text-muted-foreground">collecting</div>
       ) : (
         <svg
           viewBox={`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`}
           preserveAspectRatio="none"
-          className="mt-1 h-16 w-full"
+          className="mt-1 h-20 w-full"
           role="img"
           aria-label={`${node.label}: ${latest}`}
         >

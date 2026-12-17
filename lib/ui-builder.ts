@@ -73,6 +73,24 @@ export function consumerNeedsAttention(consumer: Consumer): boolean {
   return false;
 }
 
+/** Highlight threshold below the attention bar: busy right now (instant
+ *  CPU at least 25%) or heavy in one group (at least 15% of physical RAM). */
+export const HIGH_INSTANT_CPU_PERCENT = 25;
+export const HIGH_SHARE_OF_TOTAL = 0.15;
+
+/** True when a consumer group is currently high enough to highlight in the
+ *  overview "High now" card (a level below the Needs attention card). */
+export function consumerIsHigh(consumer: Consumer, totalBytes: number): boolean {
+  if (
+    consumer.instantCpuPercent !== null &&
+    consumer.instantCpuPercent !== undefined &&
+    consumer.instantCpuPercent >= HIGH_INSTANT_CPU_PERCENT
+  ) {
+    return true;
+  }
+  return totalBytes > 0 && consumer.bytes / totalBytes >= HIGH_SHARE_OF_TOTAL;
+}
+
 export const ATTRIBUTION_TEXT =
   "Per-process figures are resident set size. Shared pages count once per process that maps them, " +
   "so this table sums to more than the machine holds, rank with it, reconcile with the totals above.";
@@ -91,6 +109,18 @@ function rangeButtons(rangeMs: number): UiNode {
       variant: rangeMs === range.ms ? "secondary" : "ghost",
     })),
   };
+}
+
+/**
+ * Short axis time label for chart points: HH:MM local clock for ranges up
+ * to 48h, "day HH:MM" beyond that. Full ISO strings are far too wide for
+ * axis ticks and rendered overlapping in the panel.
+ */
+function formatChartTimeLabel(atMs: number, rangeMs: number): string {
+  const d = new Date(atMs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return rangeMs > 48 * 3_600_000 ? `${d.getDate()} ${hh}:${mm}` : `${hh}:${mm}`;
 }
 
 function formatResolution(resolutionMs: number, source: "raw" | "rollup" | "merged"): string {
@@ -271,7 +301,12 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
       tone: "neutral",
     });
   }
-  const historyChildren: UiNode[] = [{ kind: "row", children: historyMetrics }];
+  // Chunk the metric tiles into balanced rows of at most five so the
+  // card does not wrap into a ragged 6+4 split at panel widths.
+  const historyChildren: UiNode[] = [];
+  for (let i = 0; i < historyMetrics.length; i += 5) {
+    historyChildren.push({ kind: "row", children: historyMetrics.slice(i, i + 5) });
+  }
   const headerTexts: string[] = [];
   if (rangeMs !== HISTORY_DEFAULT_RANGE_MS && input.historyMeta != null) {
     headerTexts.push(formatResolution(input.historyMeta.resolutionMs, input.historyMeta.source));
@@ -323,7 +358,7 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
     historyChildren.push({
       kind: "chart",
       chartKind: "area",
-      labels: chartPoints.map((point) => new Date(point.atMs).toISOString()),
+      labels: chartPoints.map((point) => formatChartTimeLabel(point.atMs, rangeMs)),
       series: [{ name: "Headroom", values: chartPoints.map((point) => point.headroomBytes) }],
       unit: "bytes",
       source: rangeMs === HISTORY_DEFAULT_RANGE_MS ? "overview history" : "metrics history",
@@ -525,6 +560,43 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
   const children: UiNode[] = [historyCard, dashboardCard];
 
   if (input.byKind.length > 0) {
+    children.push({
+      kind: "card",
+      title: "Memory by kind",
+      children: [
+        {
+          kind: "chart",
+          chartKind: "donut",
+          labels: input.byKind.map((row) => kindLabel(row.kind)),
+          series: [{ name: "Bytes", values: input.byKind.map((row) => row.bytes) }],
+          unit: "bytes",
+          source: "byKind totals",
+        },
+      ],
+    });
+  }
+
+  if (input.consumers.length > 0) {
+    const topConsumers = [...input.consumers].sort((a, b) => b.bytes - a.bytes).slice(0, 8);
+    children.push({
+      kind: "card",
+      title: "Largest consumers (RAM)",
+      children: [
+        {
+          kind: "chart",
+          chartKind: "bar",
+          labels: topConsumers.map((consumer) =>
+            consumer.label.length > 18 ? `${consumer.label.slice(0, 17)}…` : consumer.label,
+          ),
+          series: [{ name: "RAM", values: topConsumers.map((consumer) => consumer.bytes) }],
+          unit: "bytes",
+          source: "largest consumers",
+        },
+      ],
+    });
+  }
+
+  if (input.byKind.length > 0) {
     const total = input.byKind.reduce((sum, row) => sum + row.bytes, 0);
     const max = Math.max(...input.byKind.map((row) => row.bytes), 1);
     children.push({
@@ -546,6 +618,20 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
         "hot, orphaned, or deleted exe",
         attentionConsumers,
         "Nothing needs attention.",
+      ),
+    );
+  }
+
+  const highNowConsumers = input.consumers.filter(
+    (consumer) => !attentionConsumers.includes(consumer) && consumerIsHigh(consumer, sample.totalBytes),
+  );
+  if (highNowConsumers.length > 0) {
+    children.push(
+      consumersRowsNode(
+        "High now",
+        "busy or heavy right now",
+        highNowConsumers,
+        "Nothing high right now.",
       ),
     );
   }
@@ -666,7 +752,14 @@ export function buildServicesSpec(input: ServicesSpecInput): UiNode {
     };
   }
 
-  const cards: UiNode[] = input.monitors.map((view) => {
+  // Highlight first: down monitors surface before pending, up, then paused;
+  // alphabetical within a state so the order is stable between polls.
+  const stateRank: Record<string, number> = { down: 0, pending: 1, up: 2, paused: 3 };
+  const orderedMonitors = [...input.monitors].sort((a, b) => {
+    const rank = (stateRank[a.state] ?? 9) - (stateRank[b.state] ?? 9);
+    return rank !== 0 ? rank : a.monitor.name.localeCompare(b.monitor.name);
+  });
+  const cards: UiNode[] = orderedMonitors.map((view) => {
     const { monitor, state } = view;
     const meta = STATE_META[state];
     const stripSummary = `${monitor.name}: ${state}, 24h uptime ${formatUptime(view.uptime24h)}, last checked ${formatAgo(view.lastCheckedAtMs, nowMs)}`;
@@ -710,7 +803,14 @@ export function buildServicesSpec(input: ServicesSpecInput): UiNode {
             label: "Latency",
             value: view.lastLatencyMs === null ? "--" : `${view.lastLatencyMs} ms`,
             note: formatAgo(view.lastCheckedAtMs, nowMs),
-            tone: "neutral",
+            tone:
+              view.lastLatencyMs === null
+                ? "neutral"
+                : view.lastLatencyMs >= 5000
+                  ? "critical"
+                  : view.lastLatencyMs >= 1000
+                    ? "warn"
+                    : "neutral",
           },
           { kind: "metric", label: "Uptime 24h", value: formatUptime(view.uptime24h), tone: "neutral" },
           { kind: "metric", label: "Uptime 7d", value: formatUptime(view.uptime7d), tone: "neutral" },
