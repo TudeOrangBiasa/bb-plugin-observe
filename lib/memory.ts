@@ -226,7 +226,13 @@ export interface HwmonDevice {
   sensors: HwmonSensor[];
 }
 
-const NO_TEMP: TempSample = { cpuCelsius: null, gpuCelsius: null, source: null };
+const NO_TEMP: TempSample = {
+  cpuCelsius: null,
+  gpuCelsius: null,
+  source: null,
+  gpuBusyPercent: null,
+  vcnBusyPercent: null,
+};
 
 /** Pure hwmon selection over already-read devices, in device order. */
 export function parseHwmonSensors(devices: readonly HwmonDevice[]): TempSample {
@@ -263,6 +269,10 @@ export function parseHwmonSensors(devices: readonly HwmonDevice[]): TempSample {
     cpuCelsius: cpu?.value ?? null,
     gpuCelsius: gpu?.value ?? null,
     source: cpu?.source ?? null,
+    // TS fallback does not read sysfs DRM busy files; the Go core owns
+    // gpuBusyPercent/vcnBusyPercent. Explicit nulls keep shapes uniform.
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   };
 }
 
@@ -321,6 +331,8 @@ export function parsePmsetTherm(text: string): TempSample {
     source: "pmset",
     thermalPressure: pressure,
     cpuSpeedLimitPercent: Number.isFinite(speed) ? speed : null,
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   };
 }
 

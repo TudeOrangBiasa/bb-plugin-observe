@@ -20,7 +20,7 @@ import {
   hostTsSamplingSource,
 } from "../lib/machine-target.ts";
 import { DashboardHistory, dashboardPointFromSample } from "../lib/dashboard-history.ts";
-import { memorySampleSchema, rpcShape } from "../lib/contract.ts";
+import { dashboardPointSchema, memorySampleSchema, rpcShape, tempSampleSchema } from "../lib/contract.ts";
 
 const row = (command, threadId = null) => ({
   pid: 1,
@@ -103,18 +103,30 @@ test("hwmon selection prefers k10temp Tctl over coretemp package, and finds amdg
     { name: "amdgpu", sensors: [{ label: "edge", milliCelsius: 50000 }] },
     { name: "nvme", sensors: [{ label: "Composite", milliCelsius: 31850 }] },
   ]);
-  assert.deepEqual(temp, { cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl" });
+  assert.deepEqual(temp, {
+    cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl",
+    gpuBusyPercent: null, vcnBusyPercent: null,
+  });
 });
 
 test("hwmon selection falls back to coretemp package label, and nulls when no sensor", () => {
   assert.deepEqual(
     parseHwmonSensors([{ name: "coretemp", sensors: [{ label: "Core 0", milliCelsius: 48000 }] }]),
-    { cpuCelsius: 48, gpuCelsius: null, source: "coretemp Core 0" },
+    {
+      cpuCelsius: 48, gpuCelsius: null, source: "coretemp Core 0",
+      gpuBusyPercent: null, vcnBusyPercent: null,
+    },
   );
-  assert.deepEqual(parseHwmonSensors([]), { cpuCelsius: null, gpuCelsius: null, source: null });
+  assert.deepEqual(parseHwmonSensors([]), {
+    cpuCelsius: null, gpuCelsius: null, source: null,
+    gpuBusyPercent: null, vcnBusyPercent: null,
+  });
   assert.deepEqual(
     parseHwmonSensors([{ name: "nvme", sensors: [{ label: "Composite", milliCelsius: 31000 }] }]),
-    { cpuCelsius: null, gpuCelsius: null, source: null },
+    {
+      cpuCelsius: null, gpuCelsius: null, source: null,
+      gpuBusyPercent: null, vcnBusyPercent: null,
+    },
   );
 });
 
@@ -129,11 +141,15 @@ test("readHwmonTemp reads a fixture hwmon tree and degrades on a missing root", 
     cpuCelsius: 58.125,
     gpuCelsius: null,
     source: "k10temp Tctl",
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   });
   assert.deepEqual(await readHwmonTemp(join(root, "nope")), {
     cpuCelsius: null,
     gpuCelsius: null,
     source: null,
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   });
 });
 
@@ -146,6 +162,8 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
       source: "pmset",
       thermalPressure: "nominal",
       cpuSpeedLimitPercent: 100,
+      gpuBusyPercent: null,
+      vcnBusyPercent: null,
     },
   );
   // Healthy Mac that never recorded a warning prints only Note lines:
@@ -162,6 +180,8 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
       source: "pmset",
       thermalPressure: "nominal",
       cpuSpeedLimitPercent: null,
+      gpuBusyPercent: null,
+      vcnBusyPercent: null,
     },
   );
   assert.deepEqual(parsePmsetTherm("Thermal Pressure: fair\nCPU_Speed_Limit: 85\n"), {
@@ -170,6 +190,8 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
     source: "pmset",
     thermalPressure: "fair",
     cpuSpeedLimitPercent: 85,
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   });
   assert.deepEqual(parsePmsetTherm("something else entirely"), {
     cpuCelsius: null,
@@ -177,6 +199,8 @@ test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage
     source: "pmset",
     thermalPressure: null,
     cpuSpeedLimitPercent: null,
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   });
 });
 
@@ -191,6 +215,41 @@ test("temp rides the memory sample schema optionally (old payloads still validat
     memorySampleSchema.safeParse({
       ...base,
       temp: { cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl" },
+    }).success,
+    true,
+  );
+  // New payloads with GPU/iGPU busy fields validate too.
+  assert.equal(
+    memorySampleSchema.safeParse({
+      ...base,
+      temp: {
+        cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl",
+        gpuBusyPercent: 37, vcnBusyPercent: 12,
+      },
+    }).success,
+    true,
+  );
+  assert.equal(
+    tempSampleSchema.safeParse({
+      cpuCelsius: null, gpuCelsius: null, source: null,
+      gpuBusyPercent: null, vcnBusyPercent: null,
+    }).success,
+    true,
+  );
+  // Dashboard points: old shape without GPU fields still validates.
+  const oldPoint = {
+    atMs: 1, cpuUsedPercent: 42, memUsedPercent: 60, load1: 1.5, tempCelsius: 66.3,
+  };
+  assert.equal(dashboardPointSchema.safeParse(oldPoint).success, true);
+  assert.equal(
+    dashboardPointSchema.safeParse({
+      ...oldPoint, gpuTempCelsius: 50, gpuBusyPercent: 37, vcnBusyPercent: 12,
+    }).success,
+    true,
+  );
+  assert.equal(
+    dashboardPointSchema.safeParse({
+      ...oldPoint, gpuTempCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null,
     }).success,
     true,
   );
@@ -264,6 +323,9 @@ test("dashboard history keeps the last 120 points, dedupes atMs, and maps sample
     load1: 1.5,
     tempCelsius: 66.3,
     thermalPressure: null,
+    gpuTempCelsius: null,
+    gpuBusyPercent: null,
+    vcnBusyPercent: null,
   });
   const history = new DashboardHistory();
   for (let i = 0; i < 125; i += 1) history.append("local", sampleAt(i), "go-linux");
@@ -283,6 +345,7 @@ test("dashboard point maps missing cpu/temp to nulls and darwin thermal through"
   assert.deepEqual(dashboardPointFromSample(bare), {
     atMs: 1, cpuUsedPercent: null, memUsedPercent: 60, load1: null,
     tempCelsius: null, thermalPressure: null,
+    gpuTempCelsius: null, gpuBusyPercent: null, vcnBusyPercent: null,
   });
   const darwin = {
     ...sampleAt(2),
@@ -292,4 +355,24 @@ test("dashboard point maps missing cpu/temp to nulls and darwin thermal through"
     },
   };
   assert.equal(dashboardPointFromSample(darwin).thermalPressure, "fair");
+});
+
+test("dashboard point carries gpu temp and gpu/vcn busy through, defaulting nulls", () => {
+  const withGpu = {
+    ...sampleAt(3),
+    temp: {
+      cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl",
+      gpuBusyPercent: 37, vcnBusyPercent: 12,
+    },
+  };
+  const point = dashboardPointFromSample(withGpu);
+  assert.equal(point.gpuTempCelsius, 50);
+  assert.equal(point.gpuBusyPercent, 37);
+  assert.equal(point.vcnBusyPercent, 12);
+  // Temp present but busy absent (older Go binary): defaults to nulls.
+  const legacy = { ...sampleAt(4), temp: { cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl" } };
+  const legacyPoint = dashboardPointFromSample(legacy);
+  assert.equal(legacyPoint.gpuTempCelsius, 50);
+  assert.equal(legacyPoint.gpuBusyPercent, null);
+  assert.equal(legacyPoint.vcnBusyPercent, null);
 });

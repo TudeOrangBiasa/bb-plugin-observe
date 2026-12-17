@@ -9,7 +9,21 @@
  * made on the user's behalf.
  */
 import type { Database, Statement } from "better-sqlite3";
-import type { GuardEvent, HistoryPoint, MemorySample, PressureLevel } from "./contract";
+import {
+  MONITOR_MAX_COUNT,
+  type GuardEvent,
+  type HistoryPoint,
+  type MemorySample,
+  type MetricPoint,
+  type Monitor,
+  type MonitorState,
+  type MonitorStripPoint,
+  type MonitorUpsertInput,
+  type MonitorWithUptime,
+  type PressureLevel,
+  type ProbeResult,
+} from "./contract";
+import { truncateProbeError, validateMonitorUrl } from "./probes";
 
 export const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -33,17 +47,212 @@ export const MIGRATIONS = [
      thread_id TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS guard_events_at ON guard_events (at_ms DESC)`,
+  // Multi-range metrics (Phase 1): full-fidelity raw samples, then 1-minute
+  // rollups. Append-only at the end so existing databases upgrade untouched.
+  // Future retention settings belong in lib/contract.ts configSchema, wired
+  // through server.ts settings; Phase 1 keeps them as constants below.
+  `CREATE TABLE IF NOT EXISTS metric_samples (
+     machine_key TEXT NOT NULL,
+     at_ms INTEGER NOT NULL,
+     cpu_used_percent REAL,
+     load1 REAL,
+     mem_used_percent REAL,
+     headroom_bytes INTEGER,
+     swap_used_bytes INTEGER,
+     compressed_bytes INTEGER,
+     cpu_celsius REAL,
+     gpu_celsius REAL,
+     gpu_busy_percent REAL,
+     vcn_busy_percent REAL,
+     PRIMARY KEY (machine_key, at_ms)
+   )`,
+  `CREATE TABLE IF NOT EXISTS metric_rollups (
+     machine_key TEXT NOT NULL,
+     bucket_start_ms INTEGER NOT NULL,
+     cpu_avg REAL,
+     cpu_peak REAL,
+     mem_avg REAL,
+     headroom_min INTEGER,
+     headroom_avg INTEGER,
+     swap_used_max INTEGER,
+     cpu_temp_max REAL,
+     gpu_temp_max REAL,
+     gpu_busy_peak REAL,
+     vcn_busy_peak REAL,
+     n INTEGER NOT NULL,
+     PRIMARY KEY (machine_key, bucket_start_ms)
+   )`,
+  `CREATE INDEX IF NOT EXISTS metric_samples_machine_at ON metric_samples (machine_key, at_ms DESC)`,
+  `CREATE INDEX IF NOT EXISTS metric_rollups_machine_bucket ON metric_rollups (machine_key, bucket_start_ms DESC)`,
+  // Service monitors (Phase 2): user-defined HTTP(S) targets the guard
+  // probes on their own interval, plus the bounded probe history the
+  // uptime percentages and 60-bucket strips are computed from. Append-only
+  // at the end, CREATE IF NOT EXISTS, like every migration above.
+  `CREATE TABLE IF NOT EXISTS monitors (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     name TEXT,
+     url TEXT,
+     interval_sec INTEGER,
+     expected_min INTEGER,
+     expected_max INTEGER,
+     timeout_sec INTEGER,
+     enabled INTEGER,
+     created_at_ms INTEGER,
+     last_status_code INTEGER,
+     last_latency_ms INTEGER,
+     last_ok INTEGER,
+     consecutive_failures INTEGER,
+     down_since_ms INTEGER
+   )`,
+  `CREATE TABLE IF NOT EXISTS probe_results (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     monitor_id INTEGER,
+     at_ms INTEGER,
+     ok INTEGER,
+     status_code INTEGER,
+     latency_ms INTEGER,
+     error TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS probe_results_monitor_at ON probe_results (monitor_id, at_ms DESC)`,
 ];
 
 /** Six hours at a ten-second sample. Enough to see a build tip the machine over. */
 const HISTORY_RETENTION_MS = 6 * 3_600_000;
 const EVENT_RETENTION = 500;
 
+/* Multi-range metrics retention (Phase 1 constants; a future settings toggle
+ * would surface these through configSchema in lib/contract.ts). */
+export const METRIC_RAW_RETENTION_MS = 48 * 3_600_000;
+export const METRIC_ROLLUP_RETENTION_MS = 90 * 24 * 3_600_000;
+export const METRIC_BUCKET_MS = 60_000;
+export const METRIC_SAMPLE_THROTTLE_MS = 10_000;
+export const METRIC_RANGE_MIN_MS = 60_000;
+export const METRIC_RANGE_MAX_MS = 2_592_000_000; // 30 days
+export const METRIC_TARGET_MIN = 50;
+export const METRIC_TARGET_MAX = 1000;
+const METRIC_MACHINE_KEY_MAX = 128;
+
+/* Service-monitor bounds (Phase 2). The zod boundary schema in
+ * lib/contract.ts rejects out-of-range input; these clamps are the store's
+ * defensive second line for internal callers, same layering as the metric
+ * clamps above. */
+export const PROBE_RETENTION_MS = 90 * 24 * 3_600_000;
+export const MONITOR_INTERVAL_MIN_SEC = 30;
+export const MONITOR_INTERVAL_MAX_SEC = 3600;
+export const MONITOR_TIMEOUT_MIN_SEC = 2;
+export const MONITOR_TIMEOUT_MAX_SEC = 60;
+export const MONITOR_NAME_MAX_CHARS = 80;
+/** Consecutive failures at which a monitor transitions to down (and the
+ * guard writes its monitor-down event). One failure reddens the strip and
+ * clears lastOk, but does not yet declare the service down. */
+export const MONITOR_DOWN_THRESHOLD = 2;
+/** Cooldown for monitor-down agent escalation (Phase 3), separate from the
+ * 20-minute memory-pressure escalation cooldown meta. A flapping monitor
+ * transitions down repeatedly; 15 minutes bounds the thread spam it can cause. */
+export const MONITOR_ESCALATION_COOLDOWN_MS = 15 * 60_000;
+/** Meta key holding the last monitor-escalation time (epoch ms). */
+export const MONITOR_ESCALATION_META_KEY = "last-monitor-escalation";
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+/** Derived display state for one monitor row (see MonitorState in contract). */
+export function monitorStateOf(monitor: Monitor): MonitorState {
+  if (!monitor.enabled) return "paused";
+  if (monitor.lastOk === null) return "pending";
+  if (monitor.consecutiveFailures >= MONITOR_DOWN_THRESHOLD) return "down";
+  if (monitor.lastOk === false) return "pending";
+  return "up";
+}
+
+export interface MonitorEscalationDecisionInput {
+  /** True only on the probe that transitions a monitor to down. */
+  transitionedDown: boolean;
+  /** The agentEscalation setting: the operator opted in to agent threads. */
+  agentEscalation: boolean;
+  /** The configured escalation project id, or null when unset. */
+  escalationProjectId: string | null;
+  /** Last monitor-escalation time from meta, or null when never escalated. */
+  lastMonitorEscalationMs: number | null;
+  nowMs: number;
+  cooldownMs?: number;
+}
+
+/**
+ * Pure decision seam for monitor-down escalation (Phase 3): escalate only on
+ * a down transition, only when escalation is enabled and a project is
+ * configured, and only outside the monitor cooldown window. Kept pure so the
+ * wiring in server.ts can be tested without spawning real threads.
+ */
+export function shouldEscalateMonitor(input: MonitorEscalationDecisionInput): boolean {
+  if (!input.transitionedDown) return false;
+  if (!input.agentEscalation) return false;
+  if (input.escalationProjectId === null || input.escalationProjectId === "") return false;
+  const cooldownMs = input.cooldownMs ?? MONITOR_ESCALATION_COOLDOWN_MS;
+  if (input.lastMonitorEscalationMs !== null && input.nowMs - input.lastMonitorEscalationMs <= cooldownMs) {
+    return false;
+  }
+  return true;
+}
+
+/** Defensive clamp for internal callers; the RPC boundary rejects out-of-range input via zod. */
+export function clampMetricsRangeMs(rangeMs: number): number {
+  if (!Number.isFinite(rangeMs)) return METRIC_RANGE_MIN_MS;
+  return Math.min(METRIC_RANGE_MAX_MS, Math.max(METRIC_RANGE_MIN_MS, Math.round(rangeMs)));
+}
+
+export function clampMetricsTargetPoints(targetPoints: number): number {
+  if (!Number.isFinite(targetPoints)) return 400;
+  return Math.min(METRIC_TARGET_MAX, Math.max(METRIC_TARGET_MIN, Math.round(targetPoints)));
+}
+
+export function normalizeMachineKey(machineKey: string): string {
+  const trimmed = String(machineKey ?? "").trim().slice(0, METRIC_MACHINE_KEY_MAX);
+  return trimmed.length > 0 ? trimmed : "local";
+}
+
+export interface MetricsHistoryResult {
+  points: MetricPoint[];
+  resolutionMs: number;
+  source: "raw" | "rollup" | "merged";
+}
+
+export interface RecordProbeInput {
+  atMs: number;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number | null;
+  error: string | null;
+}
+
+export interface RecordProbeOutcome {
+  ok: boolean;
+  /** True only on the failure that reaches MONITOR_DOWN_THRESHOLD consecutive failures. */
+  transitionedDown: boolean;
+  /** True on the first success after a down state (>= threshold failures). */
+  transitionedUp: boolean;
+  consecutiveFailures: number;
+}
+
+export interface MonitorUptimeResult {
+  uptimePercent: number | null;
+  /** Exactly the requested bucket count (default 60), oldest first, over the requested window. */
+  points: MonitorStripPoint[];
+}
+
 export class Store {
   private readonly insertSample: Statement;
   private readonly insertEvent: Statement;
+  private readonly insertMetric: Statement;
+  /** Last accepted metric sample time per machine, keyed on sample.atMs (never wall clock). */
+  private readonly lastMetricAtMs = new Map<string, number>();
 
-  constructor(private readonly db: Database) {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
     this.insertSample = db.prepare(
       `INSERT OR REPLACE INTO samples (at_ms, used_bytes, headroom_bytes, swap_used_bytes, compressed_bytes)
        VALUES (?, ?, ?, ?, ?)`,
@@ -51,6 +260,12 @@ export class Store {
     this.insertEvent = db.prepare(
       `INSERT INTO guard_events (at_ms, level, headroom_bytes, used_fraction, action, detail, bytes_freed, thread_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.insertMetric = db.prepare(
+      `INSERT OR REPLACE INTO metric_samples
+         (machine_key, at_ms, cpu_used_percent, load1, mem_used_percent, headroom_bytes,
+          swap_used_bytes, compressed_bytes, cpu_celsius, gpu_celsius, gpu_busy_percent, vcn_busy_percent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -94,11 +309,594 @@ export class Store {
       sample.swapUsedBytes,
       sample.compressedBytes,
     );
-    const now = Date.now();
-    if (now - this.lastPruneMs > 600_000) {
-      this.lastPruneMs = now;
-      this.db.prepare(`DELETE FROM samples WHERE at_ms < ?`).run(now - HISTORY_RETENTION_MS);
+    this.pruneIfDue(Date.now());
+  }
+
+  /** The existing ten-minute prune, extended to the metric tables. */
+  private pruneIfDue(nowMs: number): void {
+    if (nowMs - this.lastPruneMs <= 600_000) return;
+    this.lastPruneMs = nowMs;
+    this.db.prepare(`DELETE FROM samples WHERE at_ms < ?`).run(nowMs - HISTORY_RETENTION_MS);
+    this.sweepMetrics(nowMs);
+  }
+
+  /**
+   * Record one full-fidelity metric row for a machine.
+   *
+   * Throttled to at most one row per machine per 10 s, judged on sample.atMs
+   * (not wall clock) so replays and tests are deterministic. The guard loop
+   * cadence is the normal caller; this is only a backstop.
+   */
+  recordMetricSample(machineKey: string, sample: MemorySample): void {
+    const key = normalizeMachineKey(machineKey);
+    const last = this.lastMetricAtMs.get(key);
+    if (last !== undefined && sample.atMs - last < METRIC_SAMPLE_THROTTLE_MS) return;
+    this.insertMetric.run(
+      key,
+      sample.atMs,
+      sample.cpu?.usedPercent ?? null,
+      sample.cpu?.load1 ?? null,
+      sample.totalBytes > 0 ? (sample.usedBytes / sample.totalBytes) * 100 : null,
+      sample.headroomBytes,
+      sample.swapUsedBytes,
+      sample.compressedBytes,
+      sample.temp?.cpuCelsius ?? null,
+      sample.temp?.gpuCelsius ?? null,
+      sample.temp?.gpuBusyPercent ?? null,
+      sample.temp?.vcnBusyPercent ?? null,
+    );
+    this.lastMetricAtMs.set(key, sample.atMs);
+    this.pruneIfDue(sample.atMs);
+  }
+
+  /**
+   * Roll raw rows older than the raw retention window into 1-minute buckets,
+   * then expire old rollups. Idempotent by construction: each bucket is
+   * recomputed from the raw rows still present (INSERT OR REPLACE), and raw
+   * rows are deleted only after their bucket is written, in one statement.
+   * Only buckets fully before the cutoff are rolled, so a bucket straddling
+   * the cutoff is never half-written and half-deleted.
+   */
+  sweepMetrics(nowMs: number): void {
+    const cutoffMs = nowMs - METRIC_RAW_RETENTION_MS;
+    const rollupBeforeBucketMs = Math.floor(cutoffMs / METRIC_BUCKET_MS) * METRIC_BUCKET_MS;
+    if (rollupBeforeBucketMs > 0) {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO metric_rollups
+             (machine_key, bucket_start_ms, cpu_avg, cpu_peak, mem_avg, headroom_min,
+              headroom_avg, swap_used_max, cpu_temp_max, gpu_temp_max, gpu_busy_peak, vcn_busy_peak, n)
+           SELECT machine_key,
+                  CAST(at_ms / ? AS INTEGER) * ? AS bucket_start_ms,
+                  AVG(cpu_used_percent), MAX(cpu_used_percent), AVG(mem_used_percent),
+                  MIN(headroom_bytes), AVG(headroom_bytes), MAX(swap_used_bytes),
+                  MAX(cpu_celsius), MAX(gpu_celsius), MAX(gpu_busy_percent), MAX(vcn_busy_percent),
+                  COUNT(*)
+           FROM metric_samples
+           WHERE at_ms < ?
+           GROUP BY machine_key, bucket_start_ms`,
+        )
+        .run(METRIC_BUCKET_MS, METRIC_BUCKET_MS, rollupBeforeBucketMs);
+      this.db.prepare(`DELETE FROM metric_samples WHERE at_ms < ?`).run(rollupBeforeBucketMs);
     }
+    this.db
+      .prepare(`DELETE FROM metric_rollups WHERE bucket_start_ms < ?`)
+      .run(nowMs - METRIC_ROLLUP_RETENTION_MS);
+    // Probe history retires on the same 90-day horizon as the rollups, in
+    // the same sweep (which the ten-minute prune drives). One statement.
+    this.db
+      .prepare(`DELETE FROM probe_results WHERE at_ms < ?`)
+      .run(nowMs - PROBE_RETENTION_MS);
+  }
+
+  /**
+   * Range query for the charts. Raw rows for ranges up to 48 h. Beyond
+   * 48 h (Phase 2 merge): the rollup segment covers [start, rawCutoff) and
+   * the raw segment covers [rawCutoff, now], where rawCutoff is now minus
+   * the 48 h raw retention, stitched into one ascending series. Each
+   * segment is downsampled proportionally to its share of the range
+   * (rollupTarget = round(target * rollupLen / range), rawTarget = the
+   * remainder), so the total never exceeds targetPoints. Bucket widths
+   * are per segment: rollup buckets are anchored at the range start with
+   * width ceil(rollupLen / rollupTarget), raw buckets are anchored at
+   * rawCutoff with width ceil(rawLen / rawTarget). Anchoring both segments
+   * at their own starts is what guarantees the seam: every rollup bucket
+   * starts strictly before rawCutoff, every raw bucket starts at or after
+   * it, so the merged series is strictly ascending with no duplicate or
+   * out-of-order point at the join. The <= 48 h raw path keeps its
+   * Phase 1 epoch-aligned buckets unchanged.
+   *
+   * Rollup point semantics (documented choice): cpu/mem use bucket averages,
+   * temps and busy use bucket peaks (the worst a minute got), and headroom
+   * uses headroom_min, because the headroom chart is a safety line and the
+   * honest series is the lowest headroom in the bucket, not its average.
+   * load1 and compressed are only stored raw, so they are null on rollup
+   * points and present on raw points, including the raw tail of a merged
+   * series. `resolutionMs` on a merged result is the rollup segment width
+   * (the coarser of the two); the raw tail is finer.
+   */
+  metricsHistory(
+    machineKey: string,
+    rangeMs: number,
+    targetPoints = 400,
+    nowMs: number = Date.now(),
+  ): MetricsHistoryResult {
+    const key = normalizeMachineKey(machineKey);
+    const range = clampMetricsRangeMs(rangeMs);
+    const target = clampMetricsTargetPoints(targetPoints);
+    const startMs = nowMs - range;
+
+    if (range <= METRIC_RAW_RETENTION_MS) {
+      const widthMs = Math.max(1, Math.ceil(range / target));
+      const rows = this.db
+        .prepare(
+          `SELECT CAST(at_ms / ? AS INTEGER) * ? AS bucket_ms,
+                  AVG(cpu_used_percent) AS cpu_used_percent,
+                  AVG(load1) AS load1,
+                  AVG(mem_used_percent) AS mem_used_percent,
+                  MIN(headroom_bytes) AS headroom_bytes,
+                  MAX(swap_used_bytes) AS swap_used_bytes,
+                  AVG(compressed_bytes) AS compressed_bytes,
+                  MAX(cpu_celsius) AS cpu_celsius,
+                  MAX(gpu_celsius) AS gpu_celsius,
+                  MAX(gpu_busy_percent) AS gpu_busy_percent,
+                  MAX(vcn_busy_percent) AS vcn_busy_percent
+           FROM metric_samples
+           WHERE machine_key = ? AND at_ms >= ? AND at_ms <= ?
+           GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
+        )
+        .all(widthMs, widthMs, key, startMs, nowMs) as Array<Record<string, number | null>>;
+      return {
+        points: rows.map((row) => ({
+          atMs: row.bucket_ms ?? 0,
+          cpuUsedPercent: row.cpu_used_percent,
+          load1: row.load1,
+          memUsedPercent: row.mem_used_percent,
+          headroomBytes: row.headroom_bytes,
+          swapUsedBytes: row.swap_used_bytes,
+          compressedBytes: row.compressed_bytes,
+          cpuCelsius: row.cpu_celsius,
+          gpuCelsius: row.gpu_celsius,
+          gpuBusyPercent: row.gpu_busy_percent,
+          vcnBusyPercent: row.vcn_busy_percent,
+        })),
+        resolutionMs: widthMs,
+        source: "raw",
+      };
+    }
+
+    // Merged path (range > 48 h): rollup segment + raw tail, per the doc
+    // comment above. Segment-relative bucket anchoring keeps each segment
+    // within its proportional share of targetPoints and the seam strict.
+    const rawCutoffMs = nowMs - METRIC_RAW_RETENTION_MS;
+    const rollupLenMs = rawCutoffMs - startMs;
+    const rawLenMs = range - rollupLenMs;
+    let rollupTarget = Math.max(1, Math.round((target * rollupLenMs) / range));
+    let rawTarget = target - rollupTarget;
+    if (rawTarget < 1) {
+      rawTarget = 1;
+      rollupTarget = target - 1;
+    }
+    const rollupWidthMs = Math.max(1, Math.ceil(rollupLenMs / rollupTarget));
+    const rawWidthMs = Math.max(1, Math.ceil(rawLenMs / rawTarget));
+
+    const rollupRows = this.db
+      .prepare(
+        `SELECT ? + CAST((bucket_start_ms - ?) / ? AS INTEGER) * ? AS bucket_ms,
+                AVG(cpu_avg) AS cpu_used_percent,
+                AVG(mem_avg) AS mem_used_percent,
+                MIN(headroom_min) AS headroom_bytes,
+                MAX(swap_used_max) AS swap_used_bytes,
+                MAX(cpu_temp_max) AS cpu_celsius,
+                MAX(gpu_temp_max) AS gpu_celsius,
+                MAX(gpu_busy_peak) AS gpu_busy_percent,
+                MAX(vcn_busy_peak) AS vcn_busy_percent
+         FROM metric_rollups
+         WHERE machine_key = ? AND bucket_start_ms >= ? AND bucket_start_ms < ?
+         GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
+      )
+      .all(
+        startMs,
+        startMs,
+        rollupWidthMs,
+        rollupWidthMs,
+        key,
+        startMs,
+        rawCutoffMs,
+      ) as Array<Record<string, number | null>>;
+
+    const rawRows = this.db
+      .prepare(
+        `SELECT ? + CAST((at_ms - ?) / ? AS INTEGER) * ? AS bucket_ms,
+                AVG(cpu_used_percent) AS cpu_used_percent,
+                AVG(load1) AS load1,
+                AVG(mem_used_percent) AS mem_used_percent,
+                MIN(headroom_bytes) AS headroom_bytes,
+                MAX(swap_used_bytes) AS swap_used_bytes,
+                AVG(compressed_bytes) AS compressed_bytes,
+                MAX(cpu_celsius) AS cpu_celsius,
+                MAX(gpu_celsius) AS gpu_celsius,
+                MAX(gpu_busy_percent) AS gpu_busy_percent,
+                MAX(vcn_busy_percent) AS vcn_busy_percent
+         FROM metric_samples
+         WHERE machine_key = ? AND at_ms >= ? AND at_ms <= ?
+         GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
+      )
+      .all(
+        rawCutoffMs,
+        rawCutoffMs,
+        rawWidthMs,
+        rawWidthMs,
+        key,
+        rawCutoffMs,
+        nowMs,
+      ) as Array<Record<string, number | null>>;
+
+    return {
+      points: [
+        ...rollupRows.map((row) => ({
+          atMs: row.bucket_ms ?? 0,
+          cpuUsedPercent: row.cpu_used_percent,
+          load1: null,
+          memUsedPercent: row.mem_used_percent,
+          headroomBytes: row.headroom_bytes,
+          swapUsedBytes: row.swap_used_bytes,
+          compressedBytes: null,
+          cpuCelsius: row.cpu_celsius,
+          gpuCelsius: row.gpu_celsius,
+          gpuBusyPercent: row.gpu_busy_percent,
+          vcnBusyPercent: row.vcn_busy_percent,
+        })),
+        ...rawRows.map((row) => ({
+          atMs: row.bucket_ms ?? 0,
+          cpuUsedPercent: row.cpu_used_percent,
+          load1: row.load1,
+          memUsedPercent: row.mem_used_percent,
+          headroomBytes: row.headroom_bytes,
+          swapUsedBytes: row.swap_used_bytes,
+          compressedBytes: row.compressed_bytes,
+          cpuCelsius: row.cpu_celsius,
+          gpuCelsius: row.gpu_celsius,
+          gpuBusyPercent: row.gpu_busy_percent,
+          vcnBusyPercent: row.vcn_busy_percent,
+        })),
+      ],
+      resolutionMs: rollupWidthMs,
+      source: "merged",
+    };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Service monitors (Phase 2)                                        */
+  /* ---------------------------------------------------------------- */
+
+  private monitorFromRow(row: {
+    id: number;
+    name: string | null;
+    url: string | null;
+    interval_sec: number | null;
+    expected_min: number | null;
+    expected_max: number | null;
+    timeout_sec: number | null;
+    enabled: number | null;
+    created_at_ms: number | null;
+    last_status_code: number | null;
+    last_latency_ms: number | null;
+    last_ok: number | null;
+    consecutive_failures: number | null;
+    down_since_ms: number | null;
+  }): Monitor {
+    return {
+      id: row.id,
+      name: row.name ?? "",
+      url: row.url ?? "",
+      intervalSec: row.interval_sec ?? 60,
+      expectedMin: row.expected_min ?? 200,
+      expectedMax: row.expected_max ?? 399,
+      timeoutSec: row.timeout_sec ?? 10,
+      enabled: row.enabled === 1,
+      createdAtMs: row.created_at_ms ?? 0,
+      lastStatusCode: row.last_status_code,
+      lastLatencyMs: row.last_latency_ms,
+      lastOk: row.last_ok === null ? null : row.last_ok === 1,
+      consecutiveFailures: row.consecutive_failures ?? 0,
+      downSinceMs: row.down_since_ms,
+    };
+  }
+
+  private monitorRowById(id: number): Monitor | null {
+    const row = this.db.prepare(`SELECT * FROM monitors WHERE id = ?`).get(id) as
+      | Parameters<Store["monitorFromRow"]>[0]
+      | undefined;
+    return row === undefined ? null : this.monitorFromRow(row);
+  }
+
+  listMonitors(): Monitor[] {
+    const rows = this.db.prepare(`SELECT * FROM monitors ORDER BY id ASC`).all() as Array<
+      Parameters<Store["monitorFromRow"]>[0]
+    >;
+    return rows.map((row) => this.monitorFromRow(row));
+  }
+
+  /**
+   * Insert a monitor, or update it when `id` is given. Validation proper
+   * lives at the RPC boundary (zod in lib/contract.ts); the clamps here
+   * are defensive for internal callers: interval 30..3600 s, timeout
+   * 2..60 s, expected range 100..599 with min<=max (swapped if reversed),
+   * name trimmed and bounded to 80 chars, URL re-validated with the same
+   * rule the boundary uses (http/https, no embedded credentials). New
+   * monitors start enabled; updates preserve the enabled flag (toggle is
+   * its own RPC). Inserting past MONITOR_MAX_COUNT throws.
+   */
+  upsertMonitor(input: MonitorUpsertInput): Monitor {
+    const name = String(input.name ?? "").trim().slice(0, MONITOR_NAME_MAX_CHARS);
+    if (name.length === 0) throw new Error("Monitor name is required.");
+    const url = String(input.url ?? "").trim();
+    const urlError = validateMonitorUrl(url);
+    if (urlError !== null) throw new Error(urlError);
+    const intervalSec = clampInt(input.intervalSec, 60, MONITOR_INTERVAL_MIN_SEC, MONITOR_INTERVAL_MAX_SEC);
+    const timeoutSec = clampInt(input.timeoutSec, 10, MONITOR_TIMEOUT_MIN_SEC, MONITOR_TIMEOUT_MAX_SEC);
+    let expectedMin = clampInt(input.expectedMin, 200, 100, 599);
+    let expectedMax = clampInt(input.expectedMax, 399, 100, 599);
+    if (expectedMin > expectedMax) [expectedMin, expectedMax] = [expectedMax, expectedMin];
+
+    if (input.id !== undefined) {
+      const existing = this.monitorRowById(input.id);
+      if (existing === null) throw new Error(`Monitor ${input.id} not found.`);
+      this.db
+        .prepare(
+          `UPDATE monitors SET name = ?, url = ?, interval_sec = ?, expected_min = ?,
+             expected_max = ?, timeout_sec = ? WHERE id = ?`,
+        )
+        .run(name, url, intervalSec, expectedMin, expectedMax, timeoutSec, input.id);
+      return this.monitorRowById(input.id) ?? existing;
+    }
+
+    const count = (
+      this.db.prepare(`SELECT COUNT(*) AS n FROM monitors`).get() as { n: number }
+    ).n;
+    if (count >= MONITOR_MAX_COUNT) {
+      throw new Error(`Maximum of ${MONITOR_MAX_COUNT} monitors reached. Delete one before adding another.`);
+    }
+    const info = this.db
+      .prepare(
+        `INSERT INTO monitors
+           (name, url, interval_sec, expected_min, expected_max, timeout_sec, enabled,
+            created_at_ms, last_status_code, last_latency_ms, last_ok, consecutive_failures, down_since_ms)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, NULL, 0, NULL)`,
+      )
+      .run(name, url, intervalSec, expectedMin, expectedMax, timeoutSec, Date.now());
+    const created = this.monitorRowById(Number(info.lastInsertRowid));
+    if (created === null) throw new Error("Monitor insert did not persist.");
+    return created;
+  }
+
+  /** Delete a monitor and every probe result it owns. Returns whether a row went away. */
+  deleteMonitor(id: number): boolean {
+    const run = this.db.transaction((monitorId: number) => {
+      this.db.prepare(`DELETE FROM probe_results WHERE monitor_id = ?`).run(monitorId);
+      const info = this.db.prepare(`DELETE FROM monitors WHERE id = ?`).run(monitorId);
+      return info.changes > 0;
+    });
+    return run(id);
+  }
+
+  setMonitorEnabled(id: number, enabled: boolean): Monitor {
+    const info = this.db
+      .prepare(`UPDATE monitors SET enabled = ? WHERE id = ?`)
+      .run(enabled ? 1 : 0, id);
+    if (info.changes === 0) throw new Error(`Monitor ${id} not found.`);
+    const updated = this.monitorRowById(id);
+    if (updated === null) throw new Error(`Monitor ${id} not found.`);
+    return updated;
+  }
+
+  /**
+   * Record one probe outcome and fold it into the monitor's last-* fields,
+   * atomically. Transition rule (documented choice): the monitor
+   * transitions to down on the failure that reaches
+   * MONITOR_DOWN_THRESHOLD (2) consecutive failures, and back up on the
+   * first success after that. A single failure is visible in the strip and
+   * in lastOk immediately, but fires no transition; `downSinceMs` starts
+   * at the first failure of the current streak and clears on success.
+   */
+  recordProbeResult(monitorId: number, result: RecordProbeInput): RecordProbeOutcome {
+    const run = this.db.transaction((input: RecordProbeInput): RecordProbeOutcome => {
+      const row = this.db.prepare(`SELECT * FROM monitors WHERE id = ?`).get(monitorId) as
+        | Parameters<Store["monitorFromRow"]>[0]
+        | undefined;
+      if (row === undefined) throw new Error(`Monitor ${monitorId} not found.`);
+      const previous = this.monitorFromRow(row);
+      const consecutiveFailures = input.ok ? 0 : previous.consecutiveFailures + 1;
+      const transitionedDown =
+        !input.ok &&
+        previous.consecutiveFailures < MONITOR_DOWN_THRESHOLD &&
+        consecutiveFailures >= MONITOR_DOWN_THRESHOLD;
+      const transitionedUp = input.ok && previous.consecutiveFailures >= MONITOR_DOWN_THRESHOLD;
+      const downSinceMs = input.ok
+        ? null
+        : previous.consecutiveFailures > 0 && previous.downSinceMs !== null
+          ? previous.downSinceMs
+          : input.atMs;
+      const latencyMs =
+        input.latencyMs === null || !Number.isFinite(input.latencyMs)
+          ? null
+          : Math.max(0, Math.round(input.latencyMs));
+      this.db
+        .prepare(
+          `INSERT INTO probe_results (monitor_id, at_ms, ok, status_code, latency_ms, error)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          monitorId,
+          input.atMs,
+          input.ok ? 1 : 0,
+          input.statusCode,
+          latencyMs,
+          input.error === null ? null : truncateProbeError(input.error),
+        );
+      this.db
+        .prepare(
+          `UPDATE monitors SET last_status_code = ?, last_latency_ms = ?, last_ok = ?,
+             consecutive_failures = ?, down_since_ms = ? WHERE id = ?`,
+        )
+        .run(input.statusCode, latencyMs, input.ok ? 1 : 0, consecutiveFailures, downSinceMs, monitorId);
+      return { ok: input.ok, transitionedDown, transitionedUp, consecutiveFailures };
+    });
+    return run(result);
+  }
+
+  private uptimePercent(monitorId: number, windowMs: number, nowMs: number): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(ok), 0) AS s FROM probe_results
+         WHERE monitor_id = ? AND at_ms >= ? AND at_ms <= ?`,
+      )
+      .get(monitorId, nowMs - windowMs, nowMs) as { n: number; s: number };
+    if (row.n === 0) return null;
+    return Math.round((row.s / row.n) * 1000) / 10;
+  }
+
+  /**
+   * Uptime over a window, plus a fixed-count bucket strip for it: the
+   * window is divided into `bucketCount` equal buckets ending at nowMs
+   * (default 60, the 24h strip60; Phase 3 passes 90 for the 90-day strip).
+   * A bucket is false if any probe in it failed, true if at least one
+   * probe ran and none failed, and null if none ran. Percent is ok probes
+   * over all probes in the window, rounded to one decimal, null when
+   * nothing was probed.
+   *
+   * Buckets are aggregated in SQL (one row per non-empty bucket), never
+   * by scanning every probe row into JS: a 90-day window at a 60-second
+   * cadence is ~130k rows per monitor, and the list payload is polled.
+   */
+  monitorUptime(
+    monitorId: number,
+    windowMs: number,
+    nowMs: number = Date.now(),
+    bucketCount = 60,
+  ): MonitorUptimeResult {
+    const window = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : 86_400_000;
+    const buckets = Number.isFinite(bucketCount) ? Math.min(366, Math.max(1, Math.round(bucketCount))) : 60;
+    const startMs = nowMs - window;
+    const widthMs = window / buckets;
+    const rows = this.db
+      .prepare(
+        `SELECT CAST((at_ms - ?) / ? AS INTEGER) AS bucket_idx,
+                COUNT(*) AS n, COALESCE(SUM(ok), 0) AS s
+         FROM probe_results
+         WHERE monitor_id = ? AND at_ms >= ? AND at_ms <= ?
+         GROUP BY bucket_idx ORDER BY bucket_idx ASC`,
+      )
+      .all(startMs, widthMs, monitorId, startMs, nowMs) as Array<{
+      bucket_idx: number;
+      n: number;
+      s: number;
+    }>;
+    const anyProbe = new Array<boolean>(buckets).fill(false);
+    const anyFailure = new Array<boolean>(buckets).fill(false);
+    for (const row of rows) {
+      const index = Math.min(buckets - 1, Math.max(0, row.bucket_idx));
+      anyProbe[index] = true;
+      if (row.s < row.n) anyFailure[index] = true;
+    }
+    return {
+      uptimePercent: this.uptimePercent(monitorId, window, nowMs),
+      points: anyProbe.map((probed, index) => ({
+        atMs: Math.round(startMs + index * widthMs),
+        ok: !probed ? null : anyFailure[index] ? false : true,
+      })),
+    };
+  }
+
+  /**
+   * The newest stored metric row for a machine, as a MetricPoint, or null
+   * when nothing has been recorded yet. Used by the Prometheus export when
+   * no live sample is in memory (see lib/prometheus.ts). This is a single
+   * row from metric_samples, not a bucket aggregate.
+   */
+  latestMetricSample(machineKey: string): MetricPoint | null {
+    const key = normalizeMachineKey(machineKey);
+    const row = this.db
+      .prepare(
+        `SELECT at_ms, cpu_used_percent, load1, mem_used_percent, headroom_bytes,
+                swap_used_bytes, compressed_bytes, cpu_celsius, gpu_celsius,
+                gpu_busy_percent, vcn_busy_percent
+         FROM metric_samples WHERE machine_key = ? ORDER BY at_ms DESC LIMIT 1`,
+      )
+      .get(key) as
+      | {
+          at_ms: number;
+          cpu_used_percent: number | null;
+          load1: number | null;
+          mem_used_percent: number | null;
+          headroom_bytes: number | null;
+          swap_used_bytes: number | null;
+          compressed_bytes: number | null;
+          cpu_celsius: number | null;
+          gpu_celsius: number | null;
+          gpu_busy_percent: number | null;
+          vcn_busy_percent: number | null;
+        }
+      | undefined;
+    if (row === undefined) return null;
+    return {
+      atMs: row.at_ms,
+      cpuUsedPercent: row.cpu_used_percent,
+      memUsedPercent: row.mem_used_percent,
+      load1: row.load1,
+      headroomBytes: row.headroom_bytes,
+      swapUsedBytes: row.swap_used_bytes,
+      compressedBytes: row.compressed_bytes,
+      cpuCelsius: row.cpu_celsius,
+      gpuCelsius: row.gpu_celsius,
+      gpuBusyPercent: row.gpu_busy_percent,
+      vcnBusyPercent: row.vcn_busy_percent,
+    };
+  }
+
+  recentProbeResults(monitorId: number, limit = 50): ProbeResult[] {
+    const bounded = Number.isFinite(limit) ? Math.min(200, Math.max(1, Math.round(limit))) : 50;
+    const rows = this.db
+      .prepare(`SELECT * FROM probe_results WHERE monitor_id = ? ORDER BY at_ms DESC, id DESC LIMIT ?`)
+      .all(monitorId, bounded) as Array<{
+      id: number;
+      monitor_id: number;
+      at_ms: number;
+      ok: number;
+      status_code: number | null;
+      latency_ms: number | null;
+      error: string | null;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      monitorId: row.monitor_id,
+      atMs: row.at_ms,
+      ok: row.ok === 1,
+      statusCode: row.status_code,
+      latencyMs: row.latency_ms,
+      error: row.error,
+    }));
+  }
+
+  /** Every monitor with its derived state, 24h/7d uptime, 60-bucket strip, and 90-day strip. */
+  monitorsWithUptime(nowMs: number = Date.now()): MonitorWithUptime[] {
+    const dayMs = 86_400_000;
+    return this.listMonitors().map((monitor) => {
+      const strip = this.monitorUptime(monitor.id, dayMs, nowMs);
+      const strip90 = this.monitorUptime(monitor.id, 90 * dayMs, nowMs, 90);
+      const lastChecked = this.recentProbeResults(monitor.id, 1)[0];
+      return {
+        monitor,
+        state: monitorStateOf(monitor),
+        uptime24h: strip.uptimePercent,
+        uptime7d: this.uptimePercent(monitor.id, 7 * dayMs, nowMs),
+        strip60: strip.points,
+        strip90: strip90.points,
+        lastLatencyMs: monitor.lastLatencyMs,
+        lastCheckedAtMs: lastChecked?.atMs ?? null,
+      };
+    });
   }
 
   /**

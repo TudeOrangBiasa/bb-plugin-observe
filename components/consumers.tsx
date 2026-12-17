@@ -1,3 +1,4 @@
+import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { formatBytes, formatDuration, formatPercent } from "@/lib/format";
@@ -125,27 +126,29 @@ export function ConsumerList({
 }) {
   const max = Math.max(...consumers.map((row) => row.bytes), 1);
   return (
-    <section className="px-4 pb-4 md:px-5">
-      <div className="flex items-baseline justify-between gap-3">
-        <h2 className="text-sm font-medium">{title}</h2>
-        {hint === undefined ? null : (
-          <span className="text-xs text-muted-foreground">{hint}</span>
+    <section className="px-4 pb-4 pt-3 md:px-5">
+      <Card className="p-4">
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 className="text-sm font-medium">{title}</h2>
+          {hint === undefined ? null : (
+            <span className="text-xs text-muted-foreground">{hint}</span>
+          )}
+        </div>
+        {consumers.length === 0 ? (
+          <p className="mt-2 text-xs text-muted-foreground">{emptyMessage}</p>
+        ) : (
+          <ul className="mt-1.5 space-y-0.5">
+            {consumers.map((consumer) => (
+              <ConsumerRow
+                key={consumer.id}
+                consumer={consumer}
+                max={max}
+                showComposition={showComposition}
+              />
+            ))}
+          </ul>
         )}
-      </div>
-      {consumers.length === 0 ? (
-        <p className="mt-2 text-xs text-muted-foreground">{emptyMessage}</p>
-      ) : (
-        <ul className="mt-1.5 space-y-0.5">
-          {consumers.map((consumer) => (
-            <ConsumerRow
-              key={consumer.id}
-              consumer={consumer}
-              max={max}
-              showComposition={showComposition}
-            />
-          ))}
-        </ul>
-      )}
+      </Card>
     </section>
   );
 }

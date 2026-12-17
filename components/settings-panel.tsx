@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
 import type { Config, ConfigPatch, ProjectRef } from "@/lib/contract";
 import type { rpcContract } from "@/server";
 
@@ -18,13 +18,13 @@ function Section({
   children: React.ReactNode;
 }) {
   return (
-    <section className="rounded-lg border border-border bg-card">
-      <header className="border-b border-border px-3 py-2">
+    <Card className="overflow-hidden p-0">
+      <header className="border-b border-border px-4 py-3">
         <h3 className="text-sm font-medium">{title}</h3>
         <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
       </header>
-      <div className="space-y-3 px-3 py-3">{children}</div>
-    </section>
+      <div className="space-y-3 px-4 py-3">{children}</div>
+    </Card>
   );
 }
 
@@ -320,22 +320,19 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           <span className="block text-xs text-muted-foreground">
             The first rung that destroys something.
           </span>
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
+          <div className="mt-1.5 flex flex-wrap gap-1.5" role="group" aria-label="Stop processes automatically">
             {AUTO_RELIEVE_OPTIONS.map((option) => (
-              <button
+              <Button
                 key={option.value}
                 type="button"
-                title={option.hint}
+                size="sm"
+                variant={config.autoRelieve === option.value ? "secondary" : "ghost"}
+                aria-label={`${option.label}: ${option.hint}`}
+                aria-pressed={config.autoRelieve === option.value}
                 onClick={() => patch({ autoRelieve: option.value })}
-                className={cn(
-                  "rounded-md border px-2.5 py-1 text-xs",
-                  config.autoRelieve === option.value
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-border text-muted-foreground hover:text-foreground",
-                )}
               >
                 {option.label}
-              </button>
+              </Button>
             ))}
           </div>
           <p className="mt-1 text-xs text-muted-foreground">

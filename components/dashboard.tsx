@@ -4,12 +4,22 @@
 // switch, and breaks the line at null values instead of inventing data.
 import { useCallback, useEffect, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { toneText, type Tone } from "@/lib/ui";
 import type { DashboardPoint, Pressure } from "@/lib/contract";
+import { dashboardPointFromMetricPoint } from "@/lib/dashboard-history";
 import type { rpcContract } from "../server";
 
 const HISTORY_POLL_MS = 30_000;
+const DASHBOARD_RANGES: Array<{ label: string; ms: number }> = [
+  { label: "1h", ms: 3_600_000 },
+  { label: "6h", ms: 21_600_000 },
+  { label: "24h", ms: 86_400_000 },
+  { label: "7d", ms: 604_800_000 },
+];
+const DASHBOARD_DEFAULT_RANGE_MS = 21_600_000;
 const WIDTH = 600;
 const HEIGHT = 64;
 
@@ -132,15 +142,45 @@ function latestValue(points: readonly DashboardPoint[], valueOf: ValueOf): numbe
 export function Dashboard({ machineId, pressure }: { machineId: string; pressure: Pressure }) {
   const rpc = useRpc<typeof rpcContract>();
   const [points, setPoints] = useState<DashboardPoint[]>([]);
+  const [rangeMs, setRangeMs] = useState(DASHBOARD_DEFAULT_RANGE_MS);
+  const [rangeNote, setRangeNote] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    rpc.call("history", machineId === "local" ? {} : { machine: machineId }).then(
-      (next) => setPoints(next.points),
-      () => {
-        // Keep the last good points; the next poll retries.
-      },
-    );
-  }, [rpc, machineId]);
+    if (rangeMs === DASHBOARD_DEFAULT_RANGE_MS) {
+      rpc.call("history", machineId === "local" ? {} : { machine: machineId }).then(
+        (next) => {
+          setPoints(next.points);
+          setRangeNote(null);
+        },
+        () => {
+          // Keep the last good points; the next poll retries.
+        },
+      );
+      return;
+    }
+    rpc
+      .call(
+        "metricsHistory",
+        machineId === "local"
+          ? { rangeMs, targetPoints: 400 }
+          : { machine: machineId, rangeMs, targetPoints: 400 },
+      )
+      .then(
+        (next) => {
+          setPoints(next.points.map(dashboardPointFromMetricPoint));
+          setRangeNote(
+            next.source === "merged"
+              ? `${Math.max(1, Math.round(next.resolutionMs / 60_000))}m rollups + raw tail`
+              : next.source === "rollup"
+                ? `${Math.max(1, Math.round(next.resolutionMs / 60_000))}m rollups`
+                : `${Math.max(1, Math.round(next.resolutionMs / 1000))}s buckets`,
+          );
+        },
+        () => {
+          // Keep the last good points; the next poll retries.
+        },
+      );
+  }, [rpc, machineId, rangeMs]);
 
   // A machine switch must not keep showing the previous machine's curves.
   useEffect(() => {
@@ -172,6 +212,29 @@ export function Dashboard({ machineId, pressure }: { machineId: string; pressure
       ? Math.max(...tempValues) + Math.max(2, (Math.max(...tempValues) - Math.min(...tempValues)) * 0.15)
       : undefined;
 
+  const gpuTempLatest = latestValue(points, (point) => point.gpuTempCelsius ?? null);
+  const gpuTempValues = points
+    .map((point) => point.gpuTempCelsius ?? null)
+    .filter((value): value is number => value !== null);
+  const gpuTempMin =
+    gpuTempValues.length > 0
+      ? Math.min(...gpuTempValues) -
+        Math.max(2, (Math.max(...gpuTempValues) - Math.min(...gpuTempValues)) * 0.15)
+      : undefined;
+  const gpuTempMax =
+    gpuTempValues.length > 0
+      ? Math.max(...gpuTempValues) +
+        Math.max(2, (Math.max(...gpuTempValues) - Math.min(...gpuTempValues)) * 0.15)
+      : undefined;
+  const hasVcn = points.some((point) => point.vcnBusyPercent !== null && point.vcnBusyPercent !== undefined);
+  const hasGpuBusy = points.some(
+    (point) => point.gpuBusyPercent !== null && point.gpuBusyPercent !== undefined,
+  );
+  const hasGpuRow = gpuTempValues.length > 0 || hasVcn || hasGpuBusy;
+  const busyLatest = latestValue(points, (point) =>
+    hasVcn ? (point.vcnBusyPercent ?? null) : (point.gpuBusyPercent ?? null),
+  );
+
   const lastPoint = points[points.length - 1];
   const thermal = pressure.sample.temp;
   const thermalText =
@@ -189,7 +252,33 @@ export function Dashboard({ machineId, pressure }: { machineId: string; pressure
       : undefined;
 
   return (
-    <section aria-label="Dashboard history" className="border-b border-border px-4 py-3 md:px-5">
+    <div className="px-4 pt-3 md:px-5">
+    <Card className="p-4">
+    <section aria-label="Dashboard history">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-medium">History</h2>
+        <span className="inline-flex flex-wrap items-center gap-1">
+          <span className="inline-flex items-center gap-1" role="group" aria-label="Dashboard range">
+            {DASHBOARD_RANGES.map((range) => (
+              <Button
+                key={range.label}
+                type="button"
+                size="sm"
+                variant={rangeMs === range.ms ? "secondary" : "ghost"}
+                aria-pressed={rangeMs === range.ms}
+                onClick={() => {
+                  setRangeMs(range.ms);
+                  setPoints([]);
+                  setRangeNote(null);
+                }}
+              >
+                {range.label}
+              </Button>
+            ))}
+          </span>
+          {rangeNote !== null ? <span className="text-xs text-muted-foreground">{rangeNote}</span> : null}
+        </span>
+      </div>
       <div className="grid gap-4 sm:grid-cols-3">
         <Sparkline
           label="CPU"
@@ -220,6 +309,34 @@ export function Dashboard({ machineId, pressure }: { machineId: string; pressure
           scaleNote={thermalNote}
         />
       </div>
+      {hasGpuRow ? (
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <Sparkline
+            label="GPU temperature"
+            points={points}
+            valueOf={(point) => point.gpuTempCelsius ?? null}
+            latest={gpuTempLatest === null ? "--" : `${gpuTempLatest.toFixed(1)}°C`}
+            min={gpuTempMin}
+            max={gpuTempMax}
+            tone={
+              gpuTempLatest !== null && gpuTempLatest >= 80
+                ? "critical"
+                : gpuTempLatest !== null && gpuTempLatest >= 65
+                  ? "warn"
+                  : "info"
+            }
+          />
+          <Sparkline
+            label={hasVcn ? "iGPU video (VCN)" : "iGPU busy"}
+            points={points}
+            valueOf={(point) => (hasVcn ? (point.vcnBusyPercent ?? null) : (point.gpuBusyPercent ?? null))}
+            latest={busyLatest === null ? "--" : `${busyLatest.toFixed(1)}%`}
+            min={0}
+            max={100}
+            tone="info"
+          />
+        </div>
+      ) : null}
       {tempLatest === null && thermalText !== null ? (
         <p className="mt-2 text-xs text-muted-foreground">
           Thermal {thermalText}
@@ -227,5 +344,7 @@ export function Dashboard({ machineId, pressure }: { machineId: string; pressure
         </p>
       ) : null}
     </section>
+    </Card>
+    </div>
   );
 }

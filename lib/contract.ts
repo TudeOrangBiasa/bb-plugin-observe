@@ -6,6 +6,7 @@
  * inferred types (`import type`), so zod never reaches the frontend bundle.
  */
 import { z } from "zod";
+import { validateMonitorUrl } from "./probes";
 
 /* ------------------------------------------------------------------ */
 /* Pressure                                                            */
@@ -77,6 +78,8 @@ export const tempSampleSchema = z.object({
   source: z.string().nullable(),
   thermalPressure: z.string().nullable().optional(),
   cpuSpeedLimitPercent: z.number().nullable().optional(),
+  gpuBusyPercent: z.number().nullable().optional(),
+  vcnBusyPercent: z.number().nullable().optional(),
 });
 export type TempSample = z.infer<typeof tempSampleSchema>;
 
@@ -298,6 +301,8 @@ export const guardEventSchema = z.object({
     "restored",
     "escalated",
     "suppressed",
+    "monitor-down",
+    "monitor-up",
   ]),
   detail: z.string(),
   bytesFreed: z.number(),
@@ -330,8 +335,52 @@ export const dashboardPointSchema = z.object({
   load1: z.number().nullable(),
   tempCelsius: z.number().nullable(),
   thermalPressure: z.string().nullable().optional(),
+  gpuTempCelsius: z.number().nullable().optional(),
+  gpuBusyPercent: z.number().nullable().optional(),
+  vcnBusyPercent: z.number().nullable().optional(),
 });
 export type DashboardPoint = z.infer<typeof dashboardPointSchema>;
+
+/**
+ * One point of the persisted multi-range metrics series (metric_samples /
+ * metric_rollups in lib/store.ts). Nulls are real gaps: a sensor that did
+ * not answer on that sample, or load1/compressed on a rollup point, where
+ * only averages and peaks survive. On rollup points headroomBytes is the
+ * bucket minimum, the honest safety series (see Store.metricsHistory).
+ */
+export const metricPointSchema = z.object({
+  atMs: z.number(),
+  cpuUsedPercent: z.number().nullable(),
+  memUsedPercent: z.number().nullable(),
+  load1: z.number().nullable(),
+  headroomBytes: z.number().nullable(),
+  swapUsedBytes: z.number().nullable(),
+  compressedBytes: z.number().nullable(),
+  cpuCelsius: z.number().nullable(),
+  gpuCelsius: z.number().nullable(),
+  gpuBusyPercent: z.number().nullable(),
+  vcnBusyPercent: z.number().nullable(),
+});
+export type MetricPoint = z.infer<typeof metricPointSchema>;
+
+/** Bounded at the boundary: 1 minute to 30 days, at most 1000 points back. */
+export const metricsHistoryInputSchema = z
+  .object({
+    machine: z.string().max(128).optional(),
+    rangeMs: z.number().int().min(60_000).max(2_592_000_000),
+    targetPoints: z.number().int().min(50).max(1000).optional(),
+  })
+  .strict();
+export type MetricsHistoryInput = z.infer<typeof metricsHistoryInputSchema>;
+
+export const metricsHistoryOutputSchema = z.object({
+  points: z.array(metricPointSchema),
+  resolutionMs: z.number(),
+  // "merged" (Phase 2): ranges over 48h stitch the rollup segment
+  // [start, now-48h) to the raw tail [now-48h, now] in one ascending series.
+  source: z.enum(["raw", "rollup", "merged"]),
+});
+export type MetricsHistoryOutput = z.infer<typeof metricsHistoryOutputSchema>;
 
 /** Which core produced a sample: local linux Go/TS, or remote darwin Go/TS via bb.host. */
 export const samplingSourceSchema = z.enum(["go-linux", "ts-linux", "go-darwin", "ts-darwin"]);
@@ -422,6 +471,131 @@ export const projectRefSchema = z.object({ id: z.string(), name: z.string() });
 export type ProjectRef = z.infer<typeof projectRefSchema>;
 
 /* ------------------------------------------------------------------ */
+/* Service monitors (Phase 2)                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One uptime monitor: a user-supplied HTTP(S) target the local guard probes
+ * on its own cadence. Monitors are local-host probes only: the RPCs below
+ * take no machine parameter, and the panel disables the Services tab
+ * actions when a remote machine is selected. Booleans ride the wire as
+ * booleans; the store keeps 0/1 integers.
+ */
+export const monitorSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  url: z.string(),
+  intervalSec: z.number(),
+  expectedMin: z.number(),
+  expectedMax: z.number(),
+  timeoutSec: z.number(),
+  enabled: z.boolean(),
+  createdAtMs: z.number(),
+  lastStatusCode: z.number().nullable(),
+  lastLatencyMs: z.number().nullable(),
+  lastOk: z.boolean().nullable(),
+  consecutiveFailures: z.number(),
+  downSinceMs: z.number().nullable(),
+});
+export type Monitor = z.infer<typeof monitorSchema>;
+
+export const probeResultSchema = z.object({
+  id: z.number(),
+  monitorId: z.number(),
+  atMs: z.number(),
+  ok: z.boolean(),
+  statusCode: z.number().nullable(),
+  latencyMs: z.number().nullable(),
+  error: z.string().nullable(),
+});
+export type ProbeResult = z.infer<typeof probeResultSchema>;
+
+/**
+ * Derived display state. "down" requires at least two consecutive failures
+ * (the transition rule in Store.recordProbeResult); a single failure reddens
+ * the strip and clears lastOk but the state stays "pending" until the
+ * second consecutive failure confirms it.
+ */
+export const monitorStateSchema = z.enum(["paused", "down", "up", "pending"]);
+export type MonitorState = z.infer<typeof monitorStateSchema>;
+
+/** One strip bucket: ok=false if any probe in the bucket failed, true if any probe ran and none failed, null if none ran. */
+export const monitorStripPointSchema = z.object({
+  atMs: z.number(),
+  ok: z.boolean().nullable(),
+});
+export type MonitorStripPoint = z.infer<typeof monitorStripPointSchema>;
+
+export const monitorWithUptimeSchema = z.object({
+  monitor: monitorSchema,
+  state: monitorStateSchema,
+  uptime24h: z.number().nullable(),
+  uptime7d: z.number().nullable(),
+  /** Exactly 60 buckets over the last 24h, oldest first. */
+  strip60: z.array(monitorStripPointSchema),
+  /**
+   * Additive (Phase 3): exactly 90 buckets of 1 day over the last 90 days,
+   * oldest first, same ok semantics as strip60. Optional so older payloads
+   * and callers that do not need the long strip still validate.
+   */
+  strip90: z.array(monitorStripPointSchema).optional(),
+  lastLatencyMs: z.number().nullable(),
+  lastCheckedAtMs: z.number().nullable(),
+});
+export type MonitorWithUptime = z.infer<typeof monitorWithUptimeSchema>;
+
+/** At most 50 monitors exist at once; the store enforces the cap again. */
+export const MONITOR_MAX_COUNT = 50;
+
+export const monitorUpsertInputSchema = z
+  .object({
+    id: z.number().int().positive().optional(),
+    name: z.string().trim().min(1).max(80),
+    url: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((value) => validateMonitorUrl(value) === null, {
+        message: "Monitor URL must be a valid http(s) URL without embedded credentials.",
+      }),
+    intervalSec: z.number().int().min(30).max(3600).optional(),
+    expectedMin: z.number().int().min(100).max(599).optional(),
+    expectedMax: z.number().int().min(100).max(599).optional(),
+    timeoutSec: z.number().int().min(2).max(60).optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      value.expectedMin === undefined ||
+      value.expectedMax === undefined ||
+      value.expectedMin <= value.expectedMax,
+    { message: "expectedMin must be less than or equal to expectedMax." },
+  );
+export type MonitorUpsertInput = z.infer<typeof monitorUpsertInputSchema>;
+
+export const monitorsListOutputSchema = z.object({
+  monitors: z.array(monitorWithUptimeSchema),
+});
+export type MonitorsListOutput = z.infer<typeof monitorsListOutputSchema>;
+
+export const monitorsUpsertOutputSchema = z.object({ monitor: monitorSchema });
+export type MonitorsUpsertOutput = z.infer<typeof monitorsUpsertOutputSchema>;
+
+export const monitorsDeleteInputSchema = z.object({ id: z.number().int().positive() }).strict();
+export type MonitorsDeleteInput = z.infer<typeof monitorsDeleteInputSchema>;
+
+export const monitorsDeleteOutputSchema = z.object({ deleted: z.boolean() });
+export type MonitorsDeleteOutput = z.infer<typeof monitorsDeleteOutputSchema>;
+
+export const monitorsToggleInputSchema = z
+  .object({ id: z.number().int().positive(), enabled: z.boolean() })
+  .strict();
+export type MonitorsToggleInput = z.infer<typeof monitorsToggleInputSchema>;
+
+export const monitorsToggleOutputSchema = z.object({ monitor: monitorSchema });
+export type MonitorsToggleOutput = z.infer<typeof monitorsToggleOutputSchema>;
+
+/* ------------------------------------------------------------------ */
 /* RPC                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -455,6 +629,13 @@ export const rpcShape = {
       samplingSource: samplingSourceSchema.optional(),
     }),
   },
+  metricsHistory: { input: metricsHistoryInputSchema, output: metricsHistoryOutputSchema },
+  // Service monitors (Phase 2). Local-host probes only: no machine input,
+  // the store is always this machine's, whatever the panel is viewing.
+  monitorsList: { input: z.object({}).strict(), output: monitorsListOutputSchema },
+  monitorsUpsert: { input: monitorUpsertInputSchema, output: monitorsUpsertOutputSchema },
+  monitorsDelete: { input: monitorsDeleteInputSchema, output: monitorsDeleteOutputSchema },
+  monitorsToggle: { input: monitorsToggleInputSchema, output: monitorsToggleOutputSchema },
   plan: {
     input: z.object({ force: z.boolean().optional() }).strict(),
     output: planSchema,
