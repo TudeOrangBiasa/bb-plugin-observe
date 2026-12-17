@@ -1,0 +1,252 @@
+/**
+ * Attribution ambiguity guard, helper exclusion helpers, temperature
+ * parsers, local-machine detection and the dashboard history ring buffer.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  attributeByPath,
+  isComposerHelperTitle,
+  stripHelperThreadConsumers,
+  stripHelperThreadRows,
+} from "../lib/procs.ts";
+import { parseHwmonSensors, parsePmsetTherm, readHwmonTemp } from "../lib/memory.ts";
+import {
+  detectLocalHostId,
+  hostGoSamplingSource,
+  hostTsSamplingSource,
+} from "../lib/machine-target.ts";
+import { DashboardHistory, dashboardPointFromSample } from "../lib/dashboard-history.ts";
+import { memorySampleSchema } from "../lib/contract.ts";
+
+const row = (command, threadId = null) => ({
+  pid: 1,
+  ppid: 0,
+  rssBytes: 1024,
+  ageSeconds: 1,
+  cpuPercent: 0,
+  user: "u",
+  command,
+  name: "node",
+  kind: "other",
+  threadId,
+  port: null,
+});
+
+test("attributeByPath drops a path shared by two threads instead of picking one", () => {
+  const shared = "/home/u/.bb/workspaces/personal";
+  const rows = [row(`node ${shared}/thr_a/app.js`)];
+  const out = attributeByPath(rows, [
+    { threadId: "thr_helper01", path: shared },
+    { threadId: "thr_real0001", path: shared },
+  ]);
+  assert.equal(out[0].threadId, null);
+});
+
+test("attributeByPath: unique nested path wins over ambiguous shared parent", () => {
+  const rows = [row("node /ws/nested/app.js"), row("node /ws/other.js")];
+  const out = attributeByPath(rows, [
+    { threadId: "thr_a0000001", path: "/ws" },
+    { threadId: "thr_b0000001", path: "/ws" },
+    { threadId: "thr_nested01", path: "/ws/nested" },
+  ]);
+  assert.equal(out[0].threadId, "thr_nested01");
+  assert.equal(out[1].threadId, null);
+});
+
+test("attributeByPath: longest unique path wins, argv threadId untouched, duplicate same-thread path fine", () => {
+  const rows = [
+    row("node /home/u/work/nested/app.js"),
+    row("node /home/u/work/nested/app.js thr_keep0001", "thr_keep0001"),
+  ];
+  const out = attributeByPath(rows, [
+    { threadId: "thr_parent001", path: "/home/u/work" },
+    { threadId: "thr_parent001", path: "/home/u/work" },
+    { threadId: "thr_nested999", path: "/home/u/work/nested" },
+  ]);
+  assert.equal(out[0].threadId, "thr_nested999");
+  assert.equal(out[1].threadId, "thr_keep0001");
+});
+
+test("helper titles are recognised by prefix and stripped from rows and consumers", () => {
+  assert.equal(isComposerHelperTitle("Composer prediction helper"), true);
+  assert.equal(isComposerHelperTitle("Composer prediction helper (2)"), true);
+  assert.equal(isComposerHelperTitle("Real thread"), false);
+  assert.equal(isComposerHelperTitle(null), false);
+  const rows = stripHelperThreadRows(
+    [row("node x thr_helper01", "thr_helper01"), row("node y", "thr_real0001")],
+    new Set(["thr_helper01"]),
+  );
+  assert.equal(rows[0].threadId, null);
+  assert.equal(rows[1].threadId, "thr_real0001");
+  const consumers = stripHelperThreadConsumers(
+    [{ threadId: "thr_helper01", threadTitle: "Composer prediction helper", label: "x" }],
+    new Set(["thr_helper01"]),
+  );
+  assert.equal(consumers[0].threadId, null);
+  assert.equal(consumers[0].threadTitle, null);
+});
+
+test("hwmon selection prefers k10temp Tctl over coretemp package, and finds amdgpu edge", () => {
+  const temp = parseHwmonSensors([
+    { name: "coretemp", sensors: [{ label: "Package id 0", milliCelsius: 55000 }] },
+    {
+      name: "k10temp",
+      sensors: [
+        { label: "Tctl", milliCelsius: 66300 },
+        { label: "Tdie", milliCelsius: 60000 },
+      ],
+    },
+    { name: "amdgpu", sensors: [{ label: "edge", milliCelsius: 50000 }] },
+    { name: "nvme", sensors: [{ label: "Composite", milliCelsius: 31850 }] },
+  ]);
+  assert.deepEqual(temp, { cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl" });
+});
+
+test("hwmon selection falls back to coretemp package label, and nulls when no sensor", () => {
+  assert.deepEqual(
+    parseHwmonSensors([{ name: "coretemp", sensors: [{ label: "Core 0", milliCelsius: 48000 }] }]),
+    { cpuCelsius: 48, gpuCelsius: null, source: "coretemp Core 0" },
+  );
+  assert.deepEqual(parseHwmonSensors([]), { cpuCelsius: null, gpuCelsius: null, source: null });
+  assert.deepEqual(
+    parseHwmonSensors([{ name: "nvme", sensors: [{ label: "Composite", milliCelsius: 31000 }] }]),
+    { cpuCelsius: null, gpuCelsius: null, source: null },
+  );
+});
+
+test("readHwmonTemp reads a fixture hwmon tree and degrades on a missing root", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ballast-hwmon-"));
+  const dev = join(root, "hwmon3");
+  mkdirSync(dev);
+  writeFileSync(join(dev, "name"), "k10temp\n");
+  writeFileSync(join(dev, "temp1_label"), "Tctl\n");
+  writeFileSync(join(dev, "temp1_input"), "58125\n");
+  assert.deepEqual(await readHwmonTemp(root), {
+    cpuCelsius: 58.125,
+    gpuCelsius: null,
+    source: "k10temp Tctl",
+  });
+  assert.deepEqual(await readHwmonTemp(join(root, "nope")), {
+    cpuCelsius: null,
+    gpuCelsius: null,
+    source: null,
+  });
+});
+
+test("parsePmsetTherm reads pressure and speed, and degrades to nulls on garbage", () => {
+  assert.deepEqual(
+    parsePmsetTherm("Note:...\nThermal Pressure: nominal\nCPU_Speed_Limit: 100\n"),
+    {
+      cpuCelsius: null,
+      gpuCelsius: null,
+      source: "pmset",
+      thermalPressure: "nominal",
+      cpuSpeedLimitPercent: 100,
+    },
+  );
+  assert.deepEqual(parsePmsetTherm("something else entirely"), {
+    cpuCelsius: null,
+    gpuCelsius: null,
+    source: "pmset",
+    thermalPressure: null,
+    cpuSpeedLimitPercent: null,
+  });
+});
+
+test("temp rides the memory sample schema optionally (old payloads still validate)", () => {
+  const base = {
+    atMs: 1, totalBytes: 10, freeBytes: 1, appBytes: 2, wiredBytes: 1, compressedBytes: 1,
+    cachedFileBytes: 1, purgeableBytes: 0, headroomBytes: 3, usedBytes: 4, swapTotalBytes: 0,
+    swapUsedBytes: 0, swapInRate: 0, swapOutRate: 0, compressionRatio: 1, kernelPressure: null,
+  };
+  assert.equal(memorySampleSchema.safeParse(base).success, true);
+  assert.equal(
+    memorySampleSchema.safeParse({
+      ...base,
+      temp: { cpuCelsius: 66.3, gpuCelsius: 50, source: "k10temp Tctl" },
+    }).success,
+    true,
+  );
+});
+
+test("detectLocalHostId matches hostname prefix and unique providerless host, refuses ambiguity", () => {
+  const hosts = [
+    { id: "host_mac", name: "MacBook Pro Todayz", machineProviderId: "manual" },
+    { id: "host_server", name: "homelab", machineProviderId: null },
+  ];
+  assert.equal(detectLocalHostId(hosts, "homelabtodayz"), "host_server");
+  assert.equal(detectLocalHostId(hosts, "unrelated-host"), "host_server");
+  assert.equal(
+    detectLocalHostId(
+      [
+        { id: "h1", name: "alpha", machineProviderId: null },
+        { id: "h2", name: "beta", machineProviderId: null },
+        { id: "h3", name: "gamma", machineProviderId: "manual" },
+      ],
+      "unrelated-host",
+    ),
+    null,
+  );
+  assert.equal(detectLocalHostId([{ id: "h1", name: "homelab", machineProviderId: "manual" }], "homelabtodayz"), "h1");
+});
+
+test("host sampling sources are platform-derived, never hardcoded darwin on linux", () => {
+  assert.equal(hostTsSamplingSource("linux"), "ts-linux");
+  assert.equal(hostTsSamplingSource("darwin"), "ts-darwin");
+  assert.equal(hostGoSamplingSource("darwin"), "go-darwin");
+  assert.equal(hostGoSamplingSource("linux"), "go-linux");
+});
+
+const sampleAt = (atMs) => ({
+  atMs, totalBytes: 1000, freeBytes: 0, appBytes: 0, wiredBytes: 0, compressedBytes: 0,
+  cachedFileBytes: 0, purgeableBytes: 0, headroomBytes: 400, usedBytes: 600,
+  swapTotalBytes: 0, swapUsedBytes: 0, swapInRate: 0, swapOutRate: 0,
+  compressionRatio: 1, kernelPressure: null,
+  cpu: {
+    usedPercent: 42, userPercent: 1, systemPercent: 1, idlePercent: 58,
+    load1: 1.5, load5: null, load15: null, cores: 4, counters: null,
+  },
+  temp: { cpuCelsius: 66.3, gpuCelsius: null, source: "k10temp Tctl" },
+});
+
+test("dashboard history keeps the last 120 points, dedupes atMs, and maps sample fields", () => {
+  assert.deepEqual(dashboardPointFromSample(sampleAt(7)), {
+    atMs: 7,
+    cpuUsedPercent: 42,
+    memUsedPercent: 60,
+    load1: 1.5,
+    tempCelsius: 66.3,
+    thermalPressure: null,
+  });
+  const history = new DashboardHistory();
+  for (let i = 0; i < 125; i += 1) history.append("local", sampleAt(i), "go-linux");
+  history.append("local", sampleAt(124), "go-linux");
+  const points = history.points("local");
+  assert.equal(points.length, 120);
+  assert.equal(points[0].atMs, 5);
+  assert.equal(points[points.length - 1].atMs, 124);
+  assert.equal(history.samplingSource("local"), "go-linux");
+  assert.deepEqual(history.points("nope"), []);
+});
+
+test("dashboard point maps missing cpu/temp to nulls and darwin thermal through", () => {
+  const bare = sampleAt(1);
+  delete bare.cpu;
+  delete bare.temp;
+  assert.deepEqual(dashboardPointFromSample(bare), {
+    atMs: 1, cpuUsedPercent: null, memUsedPercent: 60, load1: null,
+    tempCelsius: null, thermalPressure: null,
+  });
+  const darwin = {
+    ...sampleAt(2),
+    temp: {
+      cpuCelsius: null, gpuCelsius: null, source: "pmset",
+      thermalPressure: "fair", cpuSpeedLimitPercent: 85,
+    },
+  };
+  assert.equal(dashboardPointFromSample(darwin).thermalPressure, "fair");
+});

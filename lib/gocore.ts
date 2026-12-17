@@ -28,6 +28,7 @@ import {
   type MemorySample,
   type PressureLevel,
   type ProcessRow,
+  type TempSample,
   type Thresholds,
 } from "./contract";
 
@@ -77,6 +78,8 @@ export interface GoSampleOutput {
   needsProcessTable: boolean;
   /** Additive CPU field; absent when an older binary answers. */
   cpu?: CpuSample;
+  /** Additive temp field; absent when an older binary answers. */
+  temp?: TempSample;
   loadavg?: { load1: number; load5: number; load15: number } | null;
 }
 
@@ -462,6 +465,7 @@ export function goSampleToMemorySample(out: GoSampleOutput): MemorySample {
     compressionRatio: out.compressionRatio,
     kernelPressure: out.kernelPressure ?? null,
     ...(out.cpu !== undefined && out.cpu !== null ? { cpu: out.cpu } : {}),
+    ...(out.temp !== undefined && out.temp !== null ? { temp: out.temp } : {}),
   };
 }
 

@@ -40,11 +40,16 @@ import {
 import { ensureHostBinary } from "./lib/host-binary";
 import { sampleMemory, type RateCursor } from "./lib/memory";
 import {
+  attributeByPath,
   groupByThread,
   groupConsumers,
+  helperThreadIdsFromTitles,
   readProcesses,
+  stripHelperThreadConsumers,
+  stripHelperThreadRows,
   totalsByKind,
 } from "./lib/procs";
+import { hostGoSamplingSource, hostTsSamplingSource } from "./lib/machine-target";
 import { evaluatePressure, usedFraction } from "./lib/pressure";
 import { cadenceMs } from "./lib/policy";
 import { PROCESS_KINDS, type ProcessRow } from "./lib/contract";
@@ -191,23 +196,6 @@ function goRowsToProcessRows(processes: unknown[]): ProcessRow[] {
 }
 
 /**
- * Longest-path-first substring attribution, server.ts attributeByPath's
- * twin (kept in sync by eye; server.ts stays the local-path original).
- */
-function attributeByPath(
-  rows: ProcessRow[],
-  paths: Array<{ threadId: string; path: string }>,
-): ProcessRow[] {
-  if (paths.length === 0) return rows;
-  const sorted = [...paths].sort((a, b) => b.path.length - a.path.length);
-  return rows.map((row) => {
-    if (row.threadId !== null) return row;
-    const match = sorted.find((entry) => row.command.includes(entry.path));
-    return match === undefined ? row : { ...row, threadId: match.threadId };
-  });
-}
-
-/**
  * Cap returned rows to the HOST_ROWS_CAP largest by RSS. consumers/
  * threads/byKind were computed over the full table before this runs, so
  * trimming rows does not change the plan's candidates; it only limits
@@ -255,6 +243,21 @@ function mapGoCpu(raw: unknown): HostSampleOutput["cpu"] {
     load15: nullableNum(cpu.load15),
     cores: nullableNum(cpu.cores),
     counters,
+  };
+}
+
+/** Go sample `temp` object -> host contract temp, or null when absent/misshapen. */
+function mapGoTemp(raw: unknown): HostSampleOutput["temp"] {
+  if (raw === null || typeof raw !== "object") return null;
+  const temp = raw as Record<string, unknown>;
+  const nullableNum = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  return {
+    cpuCelsius: nullableNum(temp.cpuCelsius),
+    gpuCelsius: nullableNum(temp.gpuCelsius),
+    source: typeof temp.source === "string" ? temp.source : null,
+    thermalPressure: typeof temp.thermalPressure === "string" ? temp.thermalPressure : null,
+    cpuSpeedLimitPercent: nullableNum(temp.cpuSpeedLimitPercent),
   };
 }
 
@@ -344,11 +347,12 @@ async function sampleViaGo(
     cadenceMs: typeof out.cadenceMs === "number" ? out.cadenceMs : 0,
     sampleSeconds: typeof out.sampleSeconds === "number" ? out.sampleSeconds : input.sampleSeconds,
     needsProcessTable: out.needsProcessTable === true,
-    samplingSource: "go-darwin",
+    samplingSource: hostGoSamplingSource(process.platform),
     swapInPages: typeof out.swapInPages === "number" ? out.swapInPages : null,
     swapOutPages: typeof out.swapOutPages === "number" ? out.swapOutPages : null,
     pageSize: typeof out.pageSize === "number" ? out.pageSize : null,
     cpu: mapGoCpu(out.cpu),
+    temp: mapGoTemp(out.temp),
   };
 }
 
@@ -377,7 +381,7 @@ async function sampleViaTs(
     cadenceMs: cadenceMs({ sampleSeconds: input.sampleSeconds }, pressure.level),
     sampleSeconds: input.sampleSeconds,
     needsProcessTable: pressure.level !== "ok",
-    samplingSource: "ts-darwin",
+    samplingSource: hostTsSamplingSource(process.platform),
     swapInPages: cursor.swapInPages,
     swapOutPages: cursor.swapOutPages,
     pageSize: cursor.pageSize,
@@ -400,9 +404,18 @@ async function snapshotViaGo(
     throw new Error("ballast-core classify --group returned an incomplete object");
   }
   if (out.rows.length === 0) throw new Error("ballast-core classify --group returned no rows");
-  const fullRows = goRowsToProcessRows(out.rows as unknown[]);
-  let consumers = out.consumers as HostSnapshotOutput["consumers"];
-  let threads = out.threads as HostSnapshotOutput["threads"];
+  const helperThreadIds = helperThreadIdsFromTitles(new Map(Object.entries(input.titles)));
+  const fullRows = stripHelperThreadRows(
+    goRowsToProcessRows(out.rows as unknown[]),
+    helperThreadIds,
+  );
+  let consumers = stripHelperThreadConsumers(
+    out.consumers as HostSnapshotOutput["consumers"],
+    helperThreadIds,
+  );
+  let threads = (out.threads as HostSnapshotOutput["threads"]).filter(
+    (consumer) => consumer.threadId === null || !helperThreadIds.has(consumer.threadId),
+  );
   if (input.minBytes !== undefined) {
     // The Go live-group spawn groups at the default floor; regroup in TS
     // over the full (pre-cap) rows when the server asked for a custom one.
@@ -416,7 +429,7 @@ async function snapshotViaGo(
     consumers,
     threads,
     byKind: (Array.isArray(out.byKind) ? out.byKind : []) as HostSnapshotOutput["byKind"],
-    samplingSource: "go-darwin",
+    samplingSource: hostGoSamplingSource(process.platform),
     rowsTotal: capped.total,
     rowsTruncated: capped.truncated,
   };
@@ -424,8 +437,9 @@ async function snapshotViaGo(
 
 async function snapshotViaTs(input: HostSnapshotInput): Promise<HostSnapshotOutput> {
   const titles = new Map(Object.entries(input.titles));
+  const helperThreadIds = helperThreadIdsFromTitles(titles);
   const rawRows = await readProcesses();
-  const rows = attributeByPath(rawRows, input.paths);
+  const rows = stripHelperThreadRows(attributeByPath(rawRows, input.paths), helperThreadIds);
   const consumers =
     input.minBytes === undefined
       ? groupConsumers(rows, titles)
@@ -437,7 +451,7 @@ async function snapshotViaTs(input: HostSnapshotInput): Promise<HostSnapshotOutp
     consumers,
     threads,
     byKind: totalsByKind(consumers),
-    samplingSource: "ts-darwin",
+    samplingSource: hostTsSamplingSource(process.platform),
     rowsTotal: capped.total,
     rowsTruncated: capped.truncated,
   };
@@ -447,6 +461,10 @@ export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
     sample: async (input, context) => {
+      // The embedded binary is darwin-only. On any other platform never
+      // extract or exec it (it would fail and mislabel the reply): sample
+      // via the TS core directly, labelled by this platform ("ts-linux").
+      if (process.platform !== "darwin") return sampleViaTs(input, context.signal);
       if (input.useGoCore === false) return sampleViaTs(input, context.signal);
       try {
         const binPath = await ensureHostBinary(context.experimental_paths.dataDir);
@@ -456,6 +474,7 @@ export default experimental_defineHostEntry({
       }
     },
     snapshot: async (input, context) => {
+      if (process.platform !== "darwin") return snapshotViaTs(input);
       if (input.useGoCore === false) return snapshotViaTs(input);
       try {
         const binPath = await ensureHostBinary(context.experimental_paths.dataDir);

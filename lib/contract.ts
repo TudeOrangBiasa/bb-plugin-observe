@@ -64,6 +64,22 @@ export const cpuSampleSchema = z.object({
 });
 export type CpuSample = z.infer<typeof cpuSampleSchema>;
 
+/**
+ * Temperature / thermal state for one sample. Additive and optional on the
+ * sample so old payloads still validate. Linux fills cpu/gpu from hwmon
+ * sensors (source names the sensor, e.g. "k10temp Tctl"); darwin has no
+ * unprivileged Celsius sensor, so it fills thermalPressure and
+ * cpuSpeedLimitPercent from `pmset -g therm` with source "pmset".
+ */
+export const tempSampleSchema = z.object({
+  cpuCelsius: z.number().nullable(),
+  gpuCelsius: z.number().nullable(),
+  source: z.string().nullable(),
+  thermalPressure: z.string().nullable().optional(),
+  cpuSpeedLimitPercent: z.number().nullable().optional(),
+});
+export type TempSample = z.infer<typeof tempSampleSchema>;
+
 export const memorySampleSchema = z.object({
   atMs: z.number(),
   totalBytes: z.number(),
@@ -102,6 +118,8 @@ export const memorySampleSchema = z.object({
   kernelPressure: z.enum(["normal", "warn", "critical"]).nullable(),
   /** Additive and optional: absent on samples recorded before CPU existed. */
   cpu: cpuSampleSchema.optional(),
+  /** Additive and optional: absent on samples recorded before temp existed. */
+  temp: tempSampleSchema.optional(),
 });
 export type MemorySample = z.infer<typeof memorySampleSchema>;
 
@@ -300,6 +318,21 @@ export const historyPointSchema = z.object({
 });
 export type HistoryPoint = z.infer<typeof historyPointSchema>;
 
+/**
+ * One point of the in-memory dashboard history (server RAM only, cleared on
+ * restart). Percent fields are 0-100; nulls break the sparkline rather than
+ * being interpolated.
+ */
+export const dashboardPointSchema = z.object({
+  atMs: z.number(),
+  cpuUsedPercent: z.number().nullable(),
+  memUsedPercent: z.number(),
+  load1: z.number().nullable(),
+  tempCelsius: z.number().nullable(),
+  thermalPressure: z.string().nullable().optional(),
+});
+export type DashboardPoint = z.infer<typeof dashboardPointSchema>;
+
 /** Which core produced a sample: local linux Go/TS, or remote darwin Go/TS via bb.host. */
 export const samplingSourceSchema = z.enum(["go-linux", "ts-linux", "go-darwin", "ts-darwin"]);
 export type SamplingSource = z.infer<typeof samplingSourceSchema>;
@@ -407,6 +440,14 @@ export const rpcShape = {
   },
   overview: { input: machineInputSchema.optional(), output: overviewSchema },
   pressure: { input: machineInputSchema.optional(), output: pressureSchema },
+  history: {
+    input: machineInputSchema.optional(),
+    output: z.object({
+      points: z.array(dashboardPointSchema),
+      machine: z.string(),
+      samplingSource: samplingSourceSchema.optional(),
+    }),
+  },
   plan: {
     input: z.object({ force: z.boolean().optional() }).strict(),
     output: planSchema,

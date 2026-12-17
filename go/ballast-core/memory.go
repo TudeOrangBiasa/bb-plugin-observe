@@ -31,6 +31,9 @@ type MemorySample struct {
 	// Cpu is set by the sample command (cpu.go); additive, omitempty so
 	// the pure memory builders keep their previous JSON shape in tests.
 	Cpu *CpuSample `json:"cpu,omitempty"`
+	// Temp is set by the sample command (temp.go); additive, omitempty so
+	// the pure memory builders keep their previous JSON shape in tests.
+	Temp *TempSample `json:"temp,omitempty"`
 }
 
 // parseMeminfo mirrors lib/memory.ts parseMeminfo: "Key: N kB" -> bytes (N*1024), keys lowercased.

@@ -61,6 +61,94 @@ export function parseThreadId(command: string): string | null {
   return /\b(thr_[a-z0-9]{8,})\b/.exec(command)?.[1] ?? null;
 }
 
+/** Title prefix of the machine-generated threads composer-predictions spawns. */
+export const COMPOSER_HELPER_TITLE_PREFIX = "Composer prediction helper";
+
+/**
+ * True for a machine-generated helper thread title. Helpers share the
+ * personal-workspace environment path with every real thread there, so
+ * attributing rows to them by path captions shared BB infrastructure with a
+ * transient helper name (see swarm-checkup/slice-A-ram.md section 2).
+ */
+export function isComposerHelperTitle(title: string | null | undefined): boolean {
+  return typeof title === "string" && title.startsWith(COMPOSER_HELPER_TITLE_PREFIX);
+}
+
+/** Thread ids whose title in the given map is a composer helper title. */
+export function helperThreadIdsFromTitles(titles: ReadonlyMap<string, string>): Set<string> {
+  const ids = new Set<string>();
+  for (const [id, title] of titles) {
+    if (isComposerHelperTitle(title)) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * Attach a thread id to rows whose argv did not carry one but whose command
+ * contains that thread's environment path.
+ *
+ * Ambiguity guard: an exact path claimed by more than one distinct thread
+ * (dozens of threads share the identical personal-workspace path) is dropped
+ * entirely, because picking the first entry would caption every row in that
+ * workspace with one arbitrary thread. Unique paths survive, longest first,
+ * so a unique nested worktree still wins over a unique parent. Rows already
+ * carrying a threadId from argv are untouched. Go twin:
+ * attributeByPath in go/ballast-core/livegroup.go (parity tested there).
+ */
+export function attributeByPath(
+  rows: ProcessRow[],
+  pathsByThread: ReadonlyArray<{ threadId: string; path: string }>,
+): ProcessRow[] {
+  if (pathsByThread.length === 0) return rows;
+  const threadsByPath = new Map<string, Set<string>>();
+  for (const entry of pathsByThread) {
+    let owners = threadsByPath.get(entry.path);
+    if (owners === undefined) {
+      owners = new Set<string>();
+      threadsByPath.set(entry.path, owners);
+    }
+    owners.add(entry.threadId);
+  }
+  const unique = pathsByThread.filter((entry) => threadsByPath.get(entry.path)?.size === 1);
+  if (unique.length === 0) return rows;
+  // Longest path first: a nested worktree must win over its parent.
+  const sorted = [...unique].sort((a, b) => b.path.length - a.path.length);
+  return rows.map((row) => {
+    if (row.threadId !== null) return row;
+    const match = sorted.find((entry) => row.command.includes(entry.path));
+    return match === undefined ? row : { ...row, threadId: match.threadId };
+  });
+}
+
+/**
+ * Belt for the helper exclusion: null out threadId on rows attributed (by
+ * argv) to a helper thread id, so grouping never captions them as a helper.
+ */
+export function stripHelperThreadRows(
+  rows: ProcessRow[],
+  helperThreadIds: ReadonlySet<string>,
+): ProcessRow[] {
+  if (helperThreadIds.size === 0) return rows;
+  return rows.map((row) =>
+    row.threadId !== null && helperThreadIds.has(row.threadId)
+      ? { ...row, threadId: null }
+      : row,
+  );
+}
+
+/** Null helper attribution on grouped consumers (threadId and threadTitle). */
+export function stripHelperThreadConsumers(
+  consumers: Consumer[],
+  helperThreadIds: ReadonlySet<string>,
+): Consumer[] {
+  if (helperThreadIds.size === 0) return consumers;
+  return consumers.map((consumer) =>
+    consumer.threadId !== null && helperThreadIds.has(consumer.threadId)
+      ? { ...consumer, threadId: null, threadTitle: null }
+      : consumer,
+  );
+}
+
 /**
  * A headless or automation-driven browser, as distinct from the one the user
  * is reading this in.

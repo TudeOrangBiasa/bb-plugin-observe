@@ -54,7 +54,18 @@ import {
 } from "./lib/gocore";
 import { hostContract, type HostSampleOutput } from "./lib/host-contract";
 import { DEFAULT_THRESHOLDS, evaluatePressure, usedFraction } from "./lib/pressure";
-import { groupByThread, groupConsumers, readProcesses, totalsByKind } from "./lib/procs";
+import {
+  attributeByPath,
+  groupByThread,
+  groupConsumers,
+  isComposerHelperTitle,
+  readProcesses,
+  stripHelperThreadConsumers,
+  stripHelperThreadRows,
+  totalsByKind,
+} from "./lib/procs";
+import { detectLocalHostId } from "./lib/machine-target";
+import { DashboardHistory } from "./lib/dashboard-history";
 import { applyRelief, buildPlan, type RelieveConfig } from "./lib/relieve";
 import { Store, MIGRATIONS } from "./lib/store";
 import { cadenceMs, parseLines, parsePorts } from "./lib/policy";
@@ -127,6 +138,23 @@ function renderPressure(pressure: Pressure): string {
         `, load1 ${sample.cpu.load1?.toFixed(2) ?? "--"})`
       : `  CPU        --`,
   ];
+  const temp = sample.temp;
+  if (temp !== undefined && temp !== null) {
+    if (temp.cpuCelsius !== null) {
+      lines.push(
+        `  Temp       CPU ${temp.cpuCelsius.toFixed(1)}°C` +
+          (temp.source !== null ? ` (${temp.source})` : "") +
+          (temp.gpuCelsius !== null ? ` GPU ${temp.gpuCelsius.toFixed(1)}°C` : ""),
+      );
+    } else if (
+      (temp.thermalPressure !== null && temp.thermalPressure !== undefined) ||
+      (temp.cpuSpeedLimitPercent !== null && temp.cpuSpeedLimitPercent !== undefined)
+    ) {
+      lines.push(
+        `  Thermal    ${temp.thermalPressure ?? "--"} · speed ${temp.cpuSpeedLimitPercent ?? "--"}%`,
+      );
+    }
+  }
   if (pressure.signals.length > 1) {
     lines.push("  Signals:");
     for (const signal of pressure.signals) {
@@ -327,6 +355,12 @@ export default async function plugin(bb: BbPluginApi) {
   let lastPressure: Pressure | null = null;
 
   /**
+   * Dashboard history ring buffers, server memory only. A restart clears
+   * them (no DB writes); each fresh local/remote sample appends one point.
+   */
+  const dashboardHistory = new DashboardHistory();
+
+  /**
    * Recent paging rates, for smoothing.
    *
    * Paging is bursty: a single ten-second delta swings between zero and
@@ -445,6 +479,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const pressure = await readPressureGo(config);
         lastPressure = pressure;
+        dashboardHistory.append("local", pressure.sample, lastLocalSamplingSource);
         return pressure;
       } catch (cause) {
         // Any Go failure (missing binary included) falls back to the
@@ -466,6 +501,7 @@ export default async function plugin(bb: BbPluginApi) {
     };
     const pressure = evaluatePressure(smoothed, config.thresholds);
     lastPressure = pressure;
+    dashboardHistory.append("local", pressure.sample, lastLocalSamplingSource);
     return pressure;
   }
 
@@ -485,17 +521,32 @@ export default async function plugin(bb: BbPluginApi) {
     at: number;
     titles: Map<string, string>;
     pathsByThread: Array<{ threadId: string; path: string }>;
+    helperThreadIds: Set<string>;
   } | null = null;
 
   async function readThreadTitles(): Promise<NonNullable<typeof threadCache>> {
     if (threadCache !== null && Date.now() - threadCache.at < THREAD_CACHE_MS) return threadCache;
     const titles = new Map<string, string>();
     const pathsByThread: Array<{ threadId: string; path: string }> = [];
+    const helperThreadIds = new Set<string>();
     try {
       const threads = await bb.sdk.threads.list({ includeHidden: true });
       for (const thread of threads) {
+        // Machine-generated helper threads are excluded from both the
+        // titles map and pathsByThread: they share the personal-workspace
+        // path with every real thread there, and attributing by that path
+        // captioned gigabytes of shared BB infrastructure as one helper.
+        if (isComposerHelperTitle(thread.title) || isComposerHelperTitle(thread.titleFallback)) {
+          helperThreadIds.add(thread.id);
+          continue;
+        }
         const title = thread.title ?? thread.titleFallback ?? thread.id;
         titles.set(thread.id, title);
+        // Archived threads keep their title (argv attribution may still
+        // resolve it) but their path must not claim rows: an archived
+        // thread is not running anything. SDK list items expose
+        // archivedAt (null while unarchived).
+        if (thread.archivedAt !== null && thread.archivedAt !== undefined) continue;
         const path = thread.environmentPath;
         if (typeof path === "string" && path !== "") {
           pathsByThread.push({ threadId: thread.id, path });
@@ -506,23 +557,8 @@ export default async function plugin(bb: BbPluginApi) {
       // Serve the last good mapping rather than losing every label.
       if (threadCache !== null) return threadCache;
     }
-    threadCache = { at: Date.now(), titles, pathsByThread };
+    threadCache = { at: Date.now(), titles, pathsByThread, helperThreadIds };
     return threadCache;
-  }
-
-  /** Attach a thread id to rows whose argv did not carry one but whose cwd path does. */
-  function attributeByPath(
-    rows: ProcessRow[],
-    pathsByThread: Array<{ threadId: string; path: string }>,
-  ): ProcessRow[] {
-    if (pathsByThread.length === 0) return rows;
-    // Longest path first: a nested worktree must win over its parent.
-    const sorted = [...pathsByThread].sort((a, b) => b.path.length - a.path.length);
-    return rows.map((row) => {
-      if (row.threadId !== null) return row;
-      const match = sorted.find((entry) => row.command.includes(entry.path));
-      return match === undefined ? row : { ...row, threadId: match.threadId };
-    });
   }
 
   /**
@@ -615,7 +651,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (snapshotInFlight !== null) return snapshotInFlight;
 
     snapshotInFlight = (async () => {
-      const [pressure, { titles, pathsByThread }] = await Promise.all([
+      const [pressure, { titles, pathsByThread, helperThreadIds }] = await Promise.all([
         // The guard passes its tier-1 pressure so a non-ok tick does not
         // sample twice (see the tick call site); every other caller samples
         // here as before. SNAPSHOT_TTL_MS already serves a cached snapshot
@@ -646,9 +682,13 @@ export default async function plugin(bb: BbPluginApi) {
               "ballast-core classify --group returned an empty or incomplete process table",
             );
           }
-          rows = mapped;
-          consumers = grouped.consumers;
-          threads = grouped.threads;
+          // Belt: argv-carried helper ids survived filtering above (the Go
+          // side never saw their titles), so null them at snapshot time.
+          rows = stripHelperThreadRows(mapped, helperThreadIds);
+          consumers = stripHelperThreadConsumers(grouped.consumers, helperThreadIds);
+          threads = grouped.threads.filter(
+            (consumer) => consumer.threadId === null || !helperThreadIds.has(consumer.threadId),
+          );
           liveGrouped = true;
         } catch (cause) {
           warnGoCoreOnce(cause);
@@ -656,7 +696,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (!liveGrouped) {
         const rawRows = await readProcessRows(config);
-        rows = attributeByPath(rawRows, pathsByThread);
+        rows = stripHelperThreadRows(attributeByPath(rawRows, pathsByThread), helperThreadIds);
         if (config.goCore) {
           try {
             const grouped = await groupGoCore(rows, titles);
@@ -702,17 +742,29 @@ export default async function plugin(bb: BbPluginApi) {
    * list. Throws a named error when nothing (or ambiguously many) match;
    * callers surface it rather than silently sampling the local machine.
    */
-  async function resolveMachineHostId(machine: string): Promise<{ hostId: string; name: string }> {
+  async function resolveMachineHostId(
+    machine: string,
+  ): Promise<{ hostId: string; name: string; local: boolean }> {
     const hosts = await bb.sdk.hosts.list();
+    // The SDK exposes no self/local marker on Host (see lib/machine-target);
+    // detect this server machine within the enrolled list so a named-local
+    // request (--machine homelab) routes to the LOCAL path instead of a
+    // bb.host round-trip to this same machine labelled remote/"ts-darwin".
+    const localHostId = detectLocalHostId(hosts, hostname());
+    const withLocal = (host: { id: string; name: string }) => ({
+      hostId: host.id,
+      name: host.name,
+      local: host.id === localHostId,
+    });
     const wanted = machine.trim();
     const byId = hosts.find((host) => host.id === wanted);
-    if (byId !== undefined) return { hostId: byId.id, name: byId.name };
+    if (byId !== undefined) return withLocal(byId);
     const exact = hosts.filter((host) => host.name === wanted);
     const matches =
       exact.length > 0
         ? exact
         : hosts.filter((host) => host.name.toLowerCase() === wanted.toLowerCase());
-    if (matches.length === 1) return { hostId: matches[0].id, name: matches[0].name };
+    if (matches.length === 1) return withLocal(matches[0]);
     if (matches.length === 0) {
       const known = hosts.map((host) => host.name).join(", ");
       throw new Error(
@@ -739,9 +791,15 @@ export default async function plugin(bb: BbPluginApi) {
     };
     try {
       const hosts = await bb.sdk.hosts.list();
+      // The enrolled entry for this server machine is the synthetic local
+      // entry above; listing it again would offer the same machine twice,
+      // once mislabelled as remote (see detectLocalHostId).
+      const localHostId = detectLocalHostId(hosts, hostname());
       return [
         local,
-        ...hosts.map((host) => ({
+        ...hosts
+          .filter((host) => host.id !== localHostId)
+          .map((host) => ({
           id: host.id,
           name: host.name,
           local: false,
@@ -764,7 +822,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (machine === undefined || machine.trim() === "" || machine.trim() === "local") {
       return { kind: "local" };
     }
-    const { hostId, name } = await resolveMachineHostId(machine);
+    const { hostId, name, local } = await resolveMachineHostId(machine);
+    // A named request for this server machine itself is a local request:
+    // route to the local snapshot/pressure path with local labelling, never
+    // through bb.host to the host entry on this same machine.
+    if (local) return { kind: "local" };
     return { kind: "remote", hostId, name };
   }
 
@@ -846,7 +908,7 @@ export default async function plugin(bb: BbPluginApi) {
       existing.cpuAtMs = out.atMs;
     }
     const smoothed = remoteSmooth(hostId, out.swapInRate, out.swapOutRate);
-    return {
+    const pressure: Pressure = {
       sample: {
         atMs: out.atMs,
         totalBytes: out.totalBytes,
@@ -865,12 +927,15 @@ export default async function plugin(bb: BbPluginApi) {
         compressionRatio: out.compressionRatio,
         kernelPressure: out.kernelPressure,
         ...(out.cpu !== null && out.cpu !== undefined ? { cpu: out.cpu } : {}),
+        ...(out.temp !== null && out.temp !== undefined ? { temp: out.temp } : {}),
       },
       level: out.level,
       reason: out.reason,
       signals: out.signals,
       thresholds: config.thresholds,
     };
+    dashboardHistory.append(hostId, pressure.sample, out.samplingSource);
+    return pressure;
   }
 
   function remoteCursorEntry(hostId: string) {
@@ -905,7 +970,7 @@ export default async function plugin(bb: BbPluginApi) {
     const inFlight = remoteSnapshotInFlight.get(hostId);
     if (inFlight !== undefined) return inFlight;
     const runPromise = (async (): Promise<Snapshot> => {
-      const [{ titles, pathsByThread }, pressure] = await Promise.all([
+      const [{ titles, pathsByThread, helperThreadIds }, pressure] = await Promise.all([
         readThreadTitles(),
         readPressureRemote(config, hostId, machineName),
       ]);
@@ -929,9 +994,11 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const value: Snapshot = {
         pressure,
-        rows: snap.rows,
-        consumers: snap.consumers,
-        threads: snap.threads,
+        rows: stripHelperThreadRows(snap.rows, helperThreadIds),
+        consumers: stripHelperThreadConsumers(snap.consumers, helperThreadIds),
+        threads: snap.threads.filter(
+          (consumer) => consumer.threadId === null || !helperThreadIds.has(consumer.threadId),
+        ),
         // Remote selfPids: empty by design (see above).
         selfPids: new Set<number>(),
         titles,
@@ -1330,6 +1397,28 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return readPressure(config, 5000);
     },
+    // Dashboard sparklines: the ring buffer only, sampled through exactly
+    // the pressure paths above (a stale reading refreshes via the same
+    // 5 s-cached local read, or one remote sample), so polling history
+    // never moves a rate cursor twice and never adds timers of its own.
+    history: async (input) => {
+      const config = await readConfig();
+      const target = await resolveRpcTarget(input?.machine);
+      if (target.kind === "remote") {
+        await readPressureRemote(config, target.hostId, target.name);
+        return {
+          points: dashboardHistory.points(target.hostId),
+          machine: target.hostId,
+          samplingSource: dashboardHistory.samplingSource(target.hostId),
+        };
+      }
+      await readPressure(config, 5000);
+      return {
+        points: dashboardHistory.points("local"),
+        machine: "local",
+        samplingSource: dashboardHistory.samplingSource("local") ?? lastLocalSamplingSource,
+      };
+    },
     async plan({ force }) {
       const config = await readConfig();
       if (cachedPlan !== null && force !== true && Date.now() - cachedPlan.builtAtMs < 15_000) {
@@ -1587,13 +1676,11 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute({ machine }) {
       const config = await readConfig();
+      const target = await resolveRpcTarget(machine);
       const snap =
-        machine === undefined || machine.trim() === ""
+        target.kind === "local"
           ? await snapshot(config)
-          : await (async () => {
-              const { hostId, name } = await resolveMachineHostId(machine);
-              return snapshotRemote(config, hostId, name);
-            })();
+          : await snapshotRemote(config, target.hostId, target.name);
       const lines = [renderPressure(snap.pressure)];
       if (snap.machineId !== undefined && snap.machineId !== "local") {
         lines.push(
@@ -1718,9 +1805,9 @@ export default async function plugin(bb: BbPluginApi) {
 
       const machineFlag = flag("--machine");
       const snapshotForCli = async (): Promise<Snapshot> => {
-        if (machineFlag === null || machineFlag.trim() === "") return snapshot(config);
-        const { hostId, name } = await resolveMachineHostId(machineFlag);
-        return snapshotRemote(config, hostId, name);
+        const target = await resolveRpcTarget(machineFlag ?? undefined);
+        if (target.kind === "local") return snapshot(config);
+        return snapshotRemote(config, target.hostId, target.name);
       };
 
       switch (command) {
