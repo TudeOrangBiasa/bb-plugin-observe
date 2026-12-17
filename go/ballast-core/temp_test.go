@@ -84,10 +84,79 @@ func TestReadHwmonTempFallbackAndNulls(t *testing.T) {
 	}
 }
 
+func writeDrmCard(t *testing.T, root, card, gpuBusy, vcnBusy string) {
+	t.Helper()
+	d := filepath.Join(root, card, "device")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if gpuBusy != "" {
+		if err := os.WriteFile(filepath.Join(d, "gpu_busy_percent"), []byte(gpuBusy+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if vcnBusy != "" {
+		if err := os.WriteFile(filepath.Join(d, "vcn_busy_percent"), []byte(vcnBusy+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReadDrmBusyParsesFixtureCard(t *testing.T) {
+	root := t.TempDir()
+	writeDrmCard(t, root, "card1", "37", "12")
+	gpu, vcn := readDrmBusy(root)
+	if gpu == nil || *gpu != 37 {
+		t.Fatalf("gpuBusyPercent = %v, want 37", gpu)
+	}
+	if vcn == nil || *vcn != 12 {
+		t.Fatalf("vcnBusyPercent = %v, want 12", vcn)
+	}
+	// Busy fills even when hwmon has no sensors at all.
+	got := withDrmBusy(readHwmonTemp(filepath.Join(root, "no-hwmon")), root)
+	if got.CpuCelsius != nil || got.GpuCelsius != nil {
+		t.Fatalf("hwmon without sensors = %+v, want null temps", got)
+	}
+	if got.GpuBusyPercent == nil || *got.GpuBusyPercent != 37 || got.VcnBusyPercent == nil || *got.VcnBusyPercent != 12 {
+		t.Fatalf("withDrmBusy busy = %v/%v, want 37/12", got.GpuBusyPercent, got.VcnBusyPercent)
+	}
+}
+
+func TestReadDrmBusyMissingFilesYieldNulls(t *testing.T) {
+	root := t.TempDir()
+	writeDrmCard(t, root, "card1", "", "")
+	gpu, vcn := readDrmBusy(root)
+	if gpu != nil || vcn != nil {
+		t.Fatalf("missing files busy = %v/%v, want null/null", gpu, vcn)
+	}
+	gpu, vcn = readDrmBusy(filepath.Join(root, "nope"))
+	if gpu != nil || vcn != nil {
+		t.Fatalf("missing root busy = %v/%v, want null/null", gpu, vcn)
+	}
+}
+
+func TestReadDrmBusyGarbageAndOutOfRangeYieldNulls(t *testing.T) {
+	root := t.TempDir()
+	writeDrmCard(t, root, "card1", "not-a-number", "150")
+	gpu, vcn := readDrmBusy(root)
+	if gpu != nil || vcn != nil {
+		t.Fatalf("garbage/out-of-range busy = %v/%v, want null/null", gpu, vcn)
+	}
+	// A later sorted card with valid values wins over an earlier garbage one.
+	writeDrmCard(t, root, "card2", "44", "9")
+	gpu, vcn = readDrmBusy(root)
+	if gpu == nil || *gpu != 44 || vcn == nil || *vcn != 9 {
+		t.Fatalf("second-card busy = %v/%v, want 44/9", gpu, vcn)
+	}
+}
+
 func TestParsePmsetTherm(t *testing.T) {
 	got := parsePmsetTherm("Note: ...\nThermal Pressure: nominal\nCPU_Speed_Limit: 100\n")
 	if got.CpuCelsius != nil || got.GpuCelsius != nil {
 		t.Fatalf("darwin cpu/gpu = %v/%v, want nulls", got.CpuCelsius, got.GpuCelsius)
+	}
+	if got.GpuBusyPercent != nil || got.VcnBusyPercent != nil {
+		t.Fatalf("darwin busy = %v/%v, want absent/nulls", got.GpuBusyPercent, got.VcnBusyPercent)
 	}
 	if got.Source == nil || *got.Source != "pmset" {
 		t.Fatalf("source = %v, want pmset", got.Source)
