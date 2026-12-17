@@ -16,7 +16,7 @@
  */
 import type { PressureLevel, ProcessKind, Risk } from "./contract";
 
-export type Tone = "good" | "info" | "warn" | "critical" | "neutral";
+export type Tone = "good" | "info" | "warn" | "critical" | "neutral" | "cold" | "warm";
 
 export function levelTone(level: PressureLevel): Tone {
   if (level === "critical") return "critical";
@@ -48,6 +48,10 @@ export const toneText: Record<Tone, string> = {
   warn: "text-destructive/80",
   critical: "text-destructive",
   neutral: "text-muted-foreground",
+  // Temperature scale only: cold blue, warm amber. Literal palette classes
+  // (not theme tokens) so the thermal state reads the same in both themes.
+  cold: "text-sky-500",
+  warm: "text-amber-500",
 };
 
 export const toneFill: Record<Tone, string> = {
@@ -56,6 +60,8 @@ export const toneFill: Record<Tone, string> = {
   warn: "bg-destructive/70",
   critical: "bg-destructive",
   neutral: "bg-muted-foreground",
+  cold: "bg-sky-500",
+  warm: "bg-amber-500",
 };
 
 /**
@@ -68,6 +74,8 @@ export const toneTrack: Record<Tone, string> = {
   warn: "bg-destructive/10",
   critical: "bg-destructive/15",
   neutral: "bg-muted-foreground/15",
+  cold: "bg-sky-500/15",
+  warm: "bg-amber-500/15",
 };
 
 export const toneBorder: Record<Tone, string> = {
@@ -76,6 +84,8 @@ export const toneBorder: Record<Tone, string> = {
   warn: "border-destructive/25",
   critical: "border-destructive/40",
   neutral: "border-border",
+  cold: "border-sky-500/30",
+  warm: "border-amber-500/30",
 };
 
 export function riskTone(risk: Risk): Tone {

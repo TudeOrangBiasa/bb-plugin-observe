@@ -19,7 +19,7 @@ export const SPEC_MAX_CHILDREN = 60;
 export const SPEC_MAX_SERIES_POINTS = 400;
 export const SPEC_MAX_STRIP_POINTS = 90;
 
-export const specToneSchema = z.enum(["good", "warn", "critical", "info", "neutral"]);
+export const specToneSchema = z.enum(["good", "warn", "critical", "info", "neutral", "cold", "warm"]);
 export type SpecTone = z.infer<typeof specToneSchema>;
 
 export type UiAction =
@@ -74,6 +74,8 @@ export type UiNode =
       smooth?: boolean;
       /** Phase 5 additive: gradient fill under the sparkline. */
       gradient?: boolean;
+      /** Phase 6 additive: false renders a pure line (no area fill). */
+      filled?: boolean;
     }
   | { kind: "gauge"; label: string; valuePercent: number; note?: string }
   | { kind: "segmented"; segments: Array<{ label: string; percent: number; tone?: SpecTone }> }
@@ -209,6 +211,8 @@ const sparklineNodeSchema = z
     // Phase 5 additive: same smoothing/gradient flags as chart nodes.
     smooth: z.boolean().optional(),
     gradient: z.boolean().optional(),
+    // Phase 6 additive: false renders a pure line (no area fill).
+    filled: z.boolean().optional(),
   })
   .strict();
 

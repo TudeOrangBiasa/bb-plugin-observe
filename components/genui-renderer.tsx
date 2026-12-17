@@ -50,9 +50,32 @@ interface RenderCounter {
 }
 
 function segmentsOf(values: readonly (number | null)[]): Array<Array<[number, number]>> {
+  // Bridge short null runs (<= 2 missing samples) by linear interpolation
+  // instead of breaking the line into islands. Longer gaps still break:
+  // a missing stretch of history should stay visibly missing. This is what
+  // made the 1h range look shattered - sparse busy/temp fields are null
+  // for scattered single samples at short ranges.
+  const filled: Array<number | null> = [...values];
+  let i = 0;
+  while (i < filled.length) {
+    if (filled[i] !== null) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < filled.length && filled[j] === null) j += 1;
+    const prev = i > 0 ? filled[i - 1] : null;
+    const next = j < filled.length ? filled[j] : null;
+    if (prev !== null && next !== null && j - i <= 2) {
+      for (let k = i; k < j; k += 1) {
+        filled[k] = prev + ((next - prev) * (k - i + 1)) / (j - i + 1);
+      }
+    }
+    i = j;
+  }
   const segments: Array<Array<[number, number]>> = [];
   let current: Array<[number, number]> = [];
-  values.forEach((value, index) => {
+  filled.forEach((value, index) => {
     if (value === null) {
       if (current.length > 0) segments.push(current);
       current = [];
@@ -429,7 +452,7 @@ function SparklineView({ node }: { node: SparklineNode }) {
             height={SPARK_HEIGHT}
             min={lo}
             max={hi}
-            filled
+            filled={node.filled !== false}
             smooth={node.smooth === true}
             gradient={node.gradient === true}
           />
@@ -461,7 +484,7 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
           {node.title !== undefined ? <h2 className="mb-3 text-sm font-medium">{node.title}</h2> : null}
           <div className="flex flex-col gap-3">
             {node.children.map((child, index) => (
-              <div key={index}>{renderNode(child, depth + 1, ctx, "card")}</div>
+              <div key={index} className="min-w-0">{renderNode(child, depth + 1, ctx, "card")}</div>
             ))}
           </div>
         </Card>
@@ -478,7 +501,13 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
           {node.children.map((child, index) => (
             <div
               key={index}
-              className={GROW_KINDS.has(child.kind) ? "min-w-0 flex-1 basis-32 sm:basis-40" : "shrink-0"}
+              className={
+                child.kind === "card"
+                  ? "min-w-0 basis-full sm:flex-1 sm:basis-40"
+                  : GROW_KINDS.has(child.kind)
+                    ? "min-w-0 flex-1 basis-32 sm:basis-40"
+                    : "shrink-0"
+              }
             >
               {renderNode(child, depth + 1, ctx, "row")}
             </div>
@@ -489,7 +518,7 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
       return (
         <div className={parentKind === undefined ? "flex flex-col" : "flex flex-col gap-1.5"}>
           {node.children.map((child, index) => (
-            <div key={index}>{renderNode(child, depth + 1, ctx, "stack")}</div>
+            <div key={index} className="min-w-0">{renderNode(child, depth + 1, ctx, "stack")}</div>
           ))}
         </div>
       );
