@@ -450,6 +450,25 @@ test("builder overview: each sparkline gets its own card and quiet consumers ski
   assert.match(texts, /No large consumers right now/);
 });
 
+test("builder overview: temp tones use cold/warm/critical scale, CPU sparkline is line-only, sparkline cards pair into rows", () => {
+  const pointsAt = (temp) => [
+    { atMs: NOW - 60_000, cpuUsedPercent: 10, memUsedPercent: 50, load1: 1, tempCelsius: temp, thermalPressure: null, gpuTempCelsius: temp, gpuBusyPercent: null, vcnBusyPercent: null },
+    { atMs: NOW, cpuUsedPercent: 10, memUsedPercent: 50, load1: 1, tempCelsius: temp, thermalPressure: null, gpuTempCelsius: temp, gpuBusyPercent: null, vcnBusyPercent: null },
+  ];
+  const tempToneOf = (temp) => {
+    const spec = buildOverviewSpec(overviewInput({ dashboardPoints: pointsAt(temp) }));
+    return collect(spec, "sparkline").find((node) => node.label === "Temperature")?.tone;
+  };
+  assert.equal(tempToneOf(30), "cold");
+  assert.equal(tempToneOf(55), "warm");
+  assert.equal(tempToneOf(90), "critical");
+  const spec = buildOverviewSpec(overviewInput());
+  const cpuSpark = collect(spec, "sparkline").find((node) => node.label === "CPU");
+  assert.equal(cpuSpark.filled, false);
+  const pairedRows = collect(spec, "row").filter((row) => row.children.length === 2 && row.children.every((child) => child.kind === "card"));
+  assert.ok(pairedRows.length >= 1, "expected at least one two-card row for desktop pairing");
+});
+
 test("builder overview: donut, bar chart and High now card render, axis labels are short times", () => {
   const spec = buildOverviewSpec(
     overviewInput({

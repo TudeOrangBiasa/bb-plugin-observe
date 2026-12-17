@@ -159,7 +159,8 @@ export function PressureBand({ pressure }: { pressure: Pressure }) {
       ? `CPU ${cpu.usedPercent.toFixed(1)}%${cpu.load1 !== null && cpu.load1 !== undefined ? ` · load ${cpu.load1.toFixed(2)}` : ""}`
       : "CPU --";
   const temp = sample.temp;
-  const tempTone = (celsius: number): Tone => (celsius >= 80 ? "critical" : celsius >= 65 ? "warn" : "neutral");
+  // Thermal scale: blue cold, warm yellow normal, red hot (see ui-builder).
+  const tempTone = (celsius: number): Tone => (celsius >= 75 ? "critical" : celsius >= 40 ? "warm" : "cold");
   const gpuHint =
     temp?.vcnBusyPercent !== null && temp?.vcnBusyPercent !== undefined
       ? `VCN ${temp.vcnBusyPercent}%`

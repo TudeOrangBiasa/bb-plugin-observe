@@ -415,14 +415,12 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
     thermal?.cpuSpeedLimitPercent !== undefined
       ? `speed ${thermal.cpuSpeedLimitPercent}%`
       : undefined;
-  const tempTone: Tone =
-    tempLatest !== null && tempLatest >= 80 ? "critical" : tempLatest !== null && tempLatest >= 65 ? "warn" : "info";
-  const gpuTempTone: Tone =
-    gpuTempLatest !== null && gpuTempLatest >= 80
-      ? "critical"
-      : gpuTempLatest !== null && gpuTempLatest >= 65
-        ? "warn"
-        : "info";
+  // Thermal color scale: blue cold, warm yellow normal, red hot. The old
+  // warn-at-65 scale kept tropical idle machines permanently red-ish.
+  const tempToneFor = (celsius: number | null): Tone =>
+    celsius === null ? "neutral" : celsius >= 75 ? "critical" : celsius >= 40 ? "warm" : "cold";
+  const tempTone: Tone = tempToneFor(tempLatest);
+  const gpuTempTone: Tone = tempToneFor(gpuTempLatest);
 
   const sparklineStack = (node: UiNode, note?: string): UiNode =>
     note === undefined
@@ -440,9 +438,10 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           values: points.map((point) => point.cpuUsedPercent),
           min: 0,
           max: 100,
-          tone: "info",
+          tone: cpuLatest !== null && cpuLatest >= 80 ? "critical" : cpuLatest !== null && cpuLatest >= 50 ? "warn" : "info",
           smooth: true,
           gradient: true,
+          filled: false,
         }),
         sparklineStack({
           kind: "sparkline",
@@ -451,7 +450,12 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           values: points.map((point) => point.memUsedPercent),
           min: 0,
           max: 100,
-          tone: "neutral",
+          tone:
+            memLatest !== null && memLatest >= pressure.thresholds.criticalPercent
+              ? "critical"
+              : memLatest !== null && memLatest >= pressure.thresholds.warnPercent
+                ? "warn"
+                : "neutral",
           smooth: true,
           gradient: true,
         }),
@@ -494,7 +498,8 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           values: points.map((point) => (hasVcn ? (point.vcnBusyPercent ?? null) : (point.gpuBusyPercent ?? null))),
           min: 0,
           max: 100,
-          tone: "info",
+          tone:
+            busyLatest !== null && busyLatest >= 90 ? "critical" : busyLatest !== null && busyLatest >= 50 ? "warn" : "info",
           smooth: true,
           gradient: true,
         },
@@ -529,13 +534,20 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
     const values = ioPoints.map((point) => channel.valueOf(point) ?? null);
     if (!values.some((value) => value !== null && Number.isFinite(value))) continue;
     const latest = latestValue(values.map((value) => ({ value })), (entry) => entry.value);
+    const seriesMax = Math.max(...values.filter((value): value is number => value !== null), 0);
     ioSparklines.push({
       kind: "sparkline",
       label: channel.label,
       latest: latest === null ? "--" : formatBps(latest),
       values,
       min: 0,
-      tone: "info",
+      // Activity state: latest rate against this series' own peak.
+      tone:
+        latest !== null && seriesMax > 0 && latest >= seriesMax * 0.8
+          ? "critical"
+          : latest !== null && seriesMax > 0 && latest >= seriesMax * 0.5
+            ? "warn"
+            : "info",
       smooth: true,
       gradient: true,
     });
@@ -578,10 +590,16 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
     const first = sparklineCards[0];
     if (first.kind === "card") first.children.unshift(...dashboardExtras);
   }
-  const dashboardCards: UiNode[] =
-    sparklineCards.length > 0
-      ? sparklineCards
-      : [{ kind: "card", title: "History", children: dashboardChildren }];
+  // Pair the per-sparkline cards into rows of two: the renderer gives card
+  // children full width below sm (one column on mobile) and flex-1 halves
+  // from sm up (two columns on desktop).
+  const dashboardCards: UiNode[] = [];
+  for (let i = 0; i < sparklineCards.length; i += 2) {
+    dashboardCards.push({ kind: "row", children: sparklineCards.slice(i, i + 2) });
+  }
+  if (dashboardCards.length === 0) {
+    dashboardCards.push({ kind: "card", title: "History", children: dashboardChildren });
+  }
 
   const children: UiNode[] = [historyCard, ...dashboardCards];
 
