@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { formatBytes, formatPercent } from "@/lib/format";
-import { toneBorder, toneFill, toneText, type Tone } from "@/lib/ui";
+import { toneBorder, toneFill, toneText, toneTrack, type Tone } from "@/lib/ui";
 import { StatTile } from "@/components/meter";
 import {
   SPEC_MAX_DEPTH,
@@ -462,9 +462,70 @@ function SparklineView({ node }: { node: SparklineNode }) {
   );
 }
 
+type HeatmapNode = Extract<UiNode, { kind: "heatmap" }>;
+
+const HEATMAP_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
+
+function heatmapCellClass(cell: 0 | 1 | 2 | null): string {
+  if (cell === 1) return toneFill.good;
+  if (cell === 2) return toneFill.critical;
+  return toneTrack.neutral;
+}
+
+function HeatmapView({ node }: { node: HeatmapNode }) {
+  let okDays = 0;
+  let failedDays = 0;
+  let noDataDays = 0;
+  for (const week of node.weeks) {
+    for (const cell of week) {
+      if (cell === 1) okDays += 1;
+      else if (cell === 2) failedDays += 1;
+      else noDataDays += 1;
+    }
+  }
+  const ariaLabel = node.ariaLabel ?? `${node.label}: ${okDays} ok days, ${failedDays} failed days, ${noDataDays} no-data days`;
+  const legend: Array<{ text: string; cell: 0 | 1 | 2 | null }> = [
+    { text: "No data", cell: null },
+    { text: "Ok", cell: 1 },
+    { text: "Failed", cell: 2 },
+  ];
+  return (
+    <div className="min-w-0">
+      <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{node.label}</span>
+      <div
+        className="mt-1 grid grid-flow-col gap-0.5"
+        role="img"
+        aria-label={ariaLabel}
+        style={{
+          gridTemplateColumns: `repeat(${Math.max(1, node.weeks.length)}, minmax(0, 1fr))`,
+          gridTemplateRows: "repeat(7, minmax(0, 1fr))",
+        }}
+      >
+        {node.weeks.map((week, weekIndex) =>
+          week.map((cell, dayIndex) => (
+            <div
+              key={`${weekIndex}-${dayIndex}`}
+              className={cn("aspect-square w-full rounded-[2px]", heatmapCellClass(cell))}
+              title={`${HEATMAP_WEEKDAYS[dayIndex]} wk ${weekIndex + 1}: ${cell === 1 ? "ok" : cell === 2 ? "failed" : "no data"}`}
+            />
+          )),
+        )}
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+        {legend.map((item) => (
+          <span key={item.text} className="inline-flex items-center gap-1.5">
+            <span aria-hidden className={cn("size-2 rounded-[2px]", heatmapCellClass(item.cell))} />
+            {item.text}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* ---------------- node rendering ---------------- */
 
-const GROW_KINDS = new Set(["sparkline", "metric", "stack", "text", "gauge", "segmented", "chart", "rows", "strip", "card"]);
+const GROW_KINDS = new Set(["sparkline", "metric", "stack", "text", "gauge", "segmented", "chart", "rows", "strip", "card", "heatmap"]);
 
 interface RenderContext {
   onAction: (action: UiAction) => void;
@@ -617,6 +678,8 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
         </div>
       );
     }
+    case "heatmap":
+      return <HeatmapView node={node} />;
     case "rows": {
       const inner = (
         <Card className="p-4">
