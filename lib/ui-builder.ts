@@ -21,10 +21,11 @@ import type {
   Pressure,
   ProcessKind,
 } from "./contract";
-import { formatAgo, formatBytes, formatDuration, formatPercent } from "./format";
+import { formatAgo, formatBps, formatBytes, formatDuration, formatPercent } from "./format";
 import { dashboardPointFromMetricPoint } from "./dashboard-history";
+import { headroomBytesAtUsedPercent } from "./pressure";
 import { barPercent, kindLabel, levelTone, type Tone } from "./ui";
-import type { UiNode } from "./ui-spec";
+import type { ChartThreshold, UiNode } from "./ui-spec";
 
 export const HISTORY_RANGE_OPTIONS: Array<{ label: string; ms: number }> = [
   { label: "1h", ms: 3_600_000 },
@@ -181,6 +182,17 @@ export interface OverviewSpecInput {
   historyMeta?: { resolutionMs: number; source: "raw" | "rollup" | "merged" } | null;
   /** Dashboard sparkline points for the active range (ring buffer at 6h, mapped metrics otherwise). */
   dashboardPoints?: readonly DashboardPoint[];
+  /**
+   * Phase 5: most recent bandwidth rates (store.latestRates), for the
+   * conditional Disk read/write and Net down/up tiles. Null/absent renders
+   * no rate tiles, exactly like a machine with no IO source yet.
+   */
+  latestRates?: {
+    diskReadBps: number | null;
+    diskWriteBps: number | null;
+    netRxBps: number | null;
+    netTxBps: number | null;
+  } | null;
   byKind: ReadonlyArray<{ kind: ProcessKind; bytes: number; count: number }>;
   consumers: readonly Consumer[];
   rangeMs?: number;
@@ -236,6 +248,21 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
       tone: "neutral",
     });
   }
+  // Phase 5 bandwidth tiles, right after Disk /: one per channel with a
+  // computable rate, only when latestRates carries data.
+  if (input.latestRates != null) {
+    const rateTiles: Array<{ label: string; value: number | null }> = [
+      { label: "Disk read", value: input.latestRates.diskReadBps },
+      { label: "Disk write", value: input.latestRates.diskWriteBps },
+      { label: "Net down", value: input.latestRates.netRxBps },
+      { label: "Net up", value: input.latestRates.netTxBps },
+    ];
+    for (const tile of rateTiles) {
+      if (tile.value !== null && Number.isFinite(tile.value)) {
+        historyMetrics.push({ kind: "metric", label: tile.label, value: formatBps(tile.value), tone: "neutral" });
+      }
+    }
+  }
   if (sample.cpu?.avgFreqMHz !== null && sample.cpu?.avgFreqMHz !== undefined) {
     historyMetrics.push({
       kind: "metric",
@@ -266,6 +293,33 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
   if (chartPoints.length < 2) {
     historyChildren.push({ kind: "text", body: "Collecting history…", tone: "neutral", size: "sm" });
   } else {
+    // Phase 5 threshold lines: the headroom byte boundaries at which the
+    // warn and critical used percents trip, via the same helper
+    // gradePercent uses (lib/pressure.ts headroomBytesAtUsedPercent).
+    // Included only when distinct (warnPercent != criticalPercent) and
+    // inside the plotted domain [0, chart max].
+    const chartMax = Math.max(...chartPoints.map((point) => point.headroomBytes));
+    const chartThresholds: ChartThreshold[] = [];
+    const warnBytes = headroomBytesAtUsedPercent(sample.totalBytes, pressure.thresholds.warnPercent);
+    const criticalBytes = headroomBytesAtUsedPercent(sample.totalBytes, pressure.thresholds.criticalPercent);
+    if (
+      warnBytes !== null &&
+      criticalBytes !== null &&
+      warnBytes !== criticalBytes &&
+      warnBytes >= 0 &&
+      warnBytes <= chartMax
+    ) {
+      chartThresholds.push({ value: warnBytes, label: "warn", tone: "warn" });
+    }
+    if (
+      criticalBytes !== null &&
+      warnBytes !== null &&
+      criticalBytes !== warnBytes &&
+      criticalBytes >= 0 &&
+      criticalBytes <= chartMax
+    ) {
+      chartThresholds.push({ value: criticalBytes, label: "critical", tone: "critical" });
+    }
     historyChildren.push({
       kind: "chart",
       chartKind: "area",
@@ -274,6 +328,10 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
       unit: "bytes",
       source: rangeMs === HISTORY_DEFAULT_RANGE_MS ? "overview history" : "metrics history",
       tone,
+      smooth: true,
+      gradient: true,
+      axisLabels: true,
+      ...(chartThresholds.length > 0 ? { thresholds: chartThresholds } : {}),
     });
   }
   const historyCard: UiNode = { kind: "card", title: "Headroom over time", children: historyChildren };
@@ -344,6 +402,8 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           min: 0,
           max: 100,
           tone: "info",
+          smooth: true,
+          gradient: true,
         }),
         sparklineStack({
           kind: "sparkline",
@@ -353,6 +413,8 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           min: 0,
           max: 100,
           tone: "neutral",
+          smooth: true,
+          gradient: true,
         }),
         sparklineStack(
           {
@@ -363,6 +425,8 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
             min: tempRange.min,
             max: tempRange.max,
             tone: tempTone,
+            smooth: true,
+            gradient: true,
           },
           thermalNote,
         ),
@@ -381,6 +445,8 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           min: gpuTempRange.min,
           max: gpuTempRange.max,
           tone: gpuTempTone,
+          smooth: true,
+          gradient: true,
         },
         {
           kind: "sparkline",
@@ -390,9 +456,53 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
           min: 0,
           max: 100,
           tone: "info",
+          smooth: true,
+          gradient: true,
         },
       ],
     });
+  }
+  // Phase 5 IO sparklines: per channel, only when the points carry any
+  // non-null rate. At non-default ranges the dashboard points already map
+  // the persisted rates; at the 6h default the ring buffer has none, so
+  // fall back to metricPoints when the server supplied them.
+  const ioChannels: Array<{
+    label: string;
+    valueOf: (point: DashboardPoint) => number | null | undefined;
+  }> = [
+    { label: "Disk read", valueOf: (point) => point.diskReadBps },
+    { label: "Disk write", valueOf: (point) => point.diskWriteBps },
+    { label: "Net down", valueOf: (point) => point.netRxBps },
+    { label: "Net up", valueOf: (point) => point.netTxBps },
+  ];
+  const hasAnyRate = (candidates: readonly DashboardPoint[]): boolean =>
+    candidates.some((point) => ioChannels.some((channel) => {
+      const value = channel.valueOf(point);
+      return value !== null && value !== undefined && Number.isFinite(value);
+    }));
+  const ioPoints: readonly DashboardPoint[] = hasAnyRate(points)
+    ? points
+    : input.metricPoints != null
+      ? input.metricPoints.map(dashboardPointFromMetricPoint)
+      : points;
+  const ioSparklines: UiNode[] = [];
+  for (const channel of ioChannels) {
+    const values = ioPoints.map((point) => channel.valueOf(point) ?? null);
+    if (!values.some((value) => value !== null && Number.isFinite(value))) continue;
+    const latest = latestValue(values.map((value) => ({ value })), (entry) => entry.value);
+    ioSparklines.push({
+      kind: "sparkline",
+      label: channel.label,
+      latest: latest === null ? "--" : formatBps(latest),
+      values,
+      min: 0,
+      tone: "info",
+      smooth: true,
+      gradient: true,
+    });
+  }
+  if (ioSparklines.length > 0) {
+    dashboardChildren.push({ kind: "row", children: ioSparklines });
   }
   if (tempLatest === null && thermalText !== null) {
     dashboardChildren.push({

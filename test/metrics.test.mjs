@@ -243,6 +243,11 @@ test("dashboardPointFromMetricPoint carries cpu, mem, temps and busy through", (
     gpuTempCelsius: 50,
     gpuBusyPercent: 37,
     vcnBusyPercent: 12,
+    // Phase 5: rates ride along, null when the metric point carries none.
+    diskReadBps: null,
+    diskWriteBps: null,
+    netRxBps: null,
+    netTxBps: null,
   });
 });
 

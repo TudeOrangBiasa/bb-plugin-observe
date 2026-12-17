@@ -41,6 +41,21 @@ export function usedFraction(sample: MemorySample): number {
   return Math.min(1, sample.usedBytes / sample.totalBytes);
 }
 
+/**
+ * Headroom bytes at which a used percent boundary (warnPercent,
+ * criticalPercent) trips: totalBytes * (1 - percent/100), the inverse of
+ * gradePercent above. Single source for that boundary so the headroom
+ * chart's threshold lines (lib/ui-builder.ts) draw exactly the line the
+ * pressure level grades against, never a second formula. Null when the
+ * total is not positive or the percent is not finite.
+ */
+export function headroomBytesAtUsedPercent(totalBytes: number, usedPercent: number): number | null {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0 || !Number.isFinite(usedPercent)) return null;
+  // Rounded to whole bytes: headroom is a byte count, and the raw product
+  // (1000 * (1 - 85/100)) carries float dust like 150.00000000000003.
+  return Math.round(totalBytes * (1 - usedPercent / 100));
+}
+
 function gradePercent(sample: MemorySample, thresholds: Thresholds): Signal | null {
   const fraction = usedFraction(sample);
   const percent = fraction * 100;

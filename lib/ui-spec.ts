@@ -30,6 +30,13 @@ export type UiAction =
   | { type: "monitor-edit"; monitorId: number }
   | { type: "plan-refresh" };
 
+/** Phase 5 chart threshold line: a horizontal rule at `value` in series units. */
+export interface ChartThreshold {
+  value: number;
+  label?: string;
+  tone?: SpecTone;
+}
+
 export type UiNode =
   | { kind: "card"; title?: string; children: UiNode[] }
   | { kind: "row"; children: UiNode[] }
@@ -46,6 +53,14 @@ export type UiNode =
       unit?: string;
       source?: string;
       tone?: SpecTone;
+      /** Phase 5 additive: Catmull-Rom smoothing of the line/area path. */
+      smooth?: boolean;
+      /** Phase 5 additive: gradient fill under area charts (ignored for bars). */
+      gradient?: boolean;
+      /** Phase 5 additive: dashed threshold lines (area/line only; renderer skips bars). */
+      thresholds?: ChartThreshold[];
+      /** Phase 5 additive: evenly spaced time labels under the plot. */
+      axisLabels?: boolean;
     }
   | {
       kind: "sparkline";
@@ -55,6 +70,10 @@ export type UiNode =
       min?: number;
       max?: number;
       tone?: SpecTone;
+      /** Phase 5 additive: Catmull-Rom smoothing of the sparkline path. */
+      smooth?: boolean;
+      /** Phase 5 additive: gradient fill under the sparkline. */
+      gradient?: boolean;
     }
   | { kind: "gauge"; label: string; valuePercent: number; note?: string }
   | { kind: "segmented"; segments: Array<{ label: string; percent: number; tone?: SpecTone }> }
@@ -154,6 +173,23 @@ const chartNodeSchema = z
     // Optional additive field: preserves the level colour the handwritten
     // headroom chart carried (`levelTone(pressure.level)` in meter.tsx).
     tone: specToneSchema.optional(),
+    // Phase 5 additive chart tuning. Threshold values must be finite; the
+    // renderer additionally clamps/skips values outside the plot domain.
+    smooth: z.boolean().optional(),
+    gradient: z.boolean().optional(),
+    thresholds: z
+      .array(
+        z
+          .object({
+            value: z.number().finite(),
+            label: z.string().max(24).optional(),
+            tone: specToneSchema.optional(),
+          })
+          .strict(),
+      )
+      .max(3)
+      .optional(),
+    axisLabels: z.boolean().optional(),
   })
   .strict()
   .refine(
@@ -170,6 +206,9 @@ const sparklineNodeSchema = z
     min: z.number().optional(),
     max: z.number().optional(),
     tone: specToneSchema.optional(),
+    // Phase 5 additive: same smoothing/gradient flags as chart nodes.
+    smooth: z.boolean().optional(),
+    gradient: z.boolean().optional(),
   })
   .strict();
 

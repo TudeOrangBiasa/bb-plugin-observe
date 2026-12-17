@@ -955,6 +955,10 @@ export default async function plugin(bb: BbPluginApi) {
         kernelPressure: out.kernelPressure,
         ...(out.cpu !== null && out.cpu !== undefined ? { cpu: out.cpu } : {}),
         ...(out.temp !== null && out.temp !== undefined ? { temp: out.temp } : {}),
+        // Phase 5: remote IO counters flow into recordMetricSample below
+        // exactly like local ones; darwin hosts carry nulls and write no
+        // rate rows.
+        ...(out.io !== null && out.io !== undefined ? { io: out.io } : {}),
       },
       level: out.level,
       reason: out.reason,
@@ -1382,13 +1386,18 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     const historyPoints = target.kind === "remote" ? [] : store.history();
-    let metricPoints = null;
+    // Phase 5: the metric series is read at every range now, not only
+    // non-default ones, because it is the only source of IO rates for the
+    // sparklines (the 6h ring buffer carries counters' rates nowhere).
+    // historyMeta stays null at the default range so the displayed
+    // resolution text is unchanged.
+    const series = store.metricsHistory(machineKey, rangeMs, 400);
+    const metricPoints = series.points;
     let historyMeta: { resolutionMs: number; source: "raw" | "rollup" | "merged" } | null = null;
     if (rangeMs !== HISTORY_DEFAULT_RANGE_MS) {
-      const series = store.metricsHistory(machineKey, rangeMs, 400);
-      metricPoints = series.points;
       historyMeta = { resolutionMs: series.resolutionMs, source: series.source };
     }
+    const latestRates = store.latestRates(machineKey);
     const dashboardPoints =
       rangeMs === HISTORY_DEFAULT_RANGE_MS
         ? dashboardHistory.points(machineKey)
@@ -1399,6 +1408,7 @@ export default async function plugin(bb: BbPluginApi) {
       metricPoints,
       historyMeta,
       dashboardPoints,
+      latestRates,
       byKind: totalsByKind(snap.consumers),
       consumers: snap.consumers.slice(0, 40),
       rangeMs,

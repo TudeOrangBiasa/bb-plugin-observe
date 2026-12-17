@@ -104,6 +104,8 @@ func runSample(args []string) error {
 	sysCpuRoot := fs.String("sys-cpu-root", "/sys/devices/system/cpu", "sys cpu root for linux avg freq (cpufreq)")
 	cpuinfoPath := fs.String("cpuinfo", "/proc/cpuinfo", "cpuinfo path for linux avg freq fallback")
 	drmRoot := fs.String("drm-root", defaultDrmRoot, "drm root for linux gpu/vcn busy percents")
+	netDevPath := fs.String("net-dev", "/proc/net/dev", "path to net dev (linux io counters)")
+	diskstatsPath := fs.String("diskstats", "/proc/diskstats", "path to diskstats (linux io counters)")
 	topFile := fs.String("top-file", "", "darwin `top -l 2 -s 1 -n 0` text file (cpu percents)")
 	darwinLoadavgFile := fs.String("darwin-loadavg-file", "", "darwin vm.loadavg text file: \"{ 1.23 4.56 7.89 }\"")
 	darwinCoresFile := fs.String("darwin-cores-file", "", "darwin hw.logicalcpu text file")
@@ -230,6 +232,9 @@ func runSample(args []string) error {
 		// disks. Both are best-effort: failures degrade to null/absent.
 		sample.Cpu.AvgFreqMHz = readAvgFreqMHz(*sysCpuRoot, *cpuinfoPath)
 		sample.Disks = readDisks(defaultDiskPaths)
+		// Phase 5 IO counters (Linux only): cumulative totals; the TS
+		// store derives rates from successive samples.
+		sample.Io = readIoCounters(*netDevPath, *diskstatsPath)
 		// Busy percents fill on Linux even when no hwmon sensor exists;
 		// darwin paths never set them (absent in JSON via omitempty).
 		t := withDrmBusy(readHwmonTemp(*hwmonRoot), *drmRoot)

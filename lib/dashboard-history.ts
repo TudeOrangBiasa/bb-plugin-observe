@@ -36,6 +36,12 @@ export function dashboardPointFromMetricPoint(point: MetricPoint): DashboardPoin
     gpuTempCelsius: point.gpuCelsius,
     gpuBusyPercent: point.gpuBusyPercent,
     vcnBusyPercent: point.vcnBusyPercent,
+    // Phase 5: persisted rates ride along; null on rollup points and on
+    // samples whose counter delta was not computable (lib/store.ts).
+    diskReadBps: point.diskReadBps ?? null,
+    diskWriteBps: point.diskWriteBps ?? null,
+    netRxBps: point.netRxBps ?? null,
+    netTxBps: point.netTxBps ?? null,
   };
 }
 

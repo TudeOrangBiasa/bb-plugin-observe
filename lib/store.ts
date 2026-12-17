@@ -128,6 +128,21 @@ export const MIGRATIONS = [
      disk_storage_use_percent REAL,
      PRIMARY KEY (machine_key, at_ms)
    )`,
+  // Phase 5 bandwidth rates: one row per accepted metric sample that had a
+  // previous IO counter reading to delta against (the first sample for a
+  // machine only seeds the in-memory counters and writes no row). Rates are
+  // averages over the guard interval between the two samples, so short
+  // bursts smooth out. Swept at the 48h raw retention with no rollup, so
+  // older history points read null rates.
+  `CREATE TABLE IF NOT EXISTS metric_rates (
+     machine_key TEXT NOT NULL,
+     at_ms INTEGER NOT NULL,
+     disk_read_bps REAL,
+     disk_write_bps REAL,
+     net_rx_bps REAL,
+     net_tx_bps REAL,
+     PRIMARY KEY (machine_key, at_ms)
+   )`,
 ];
 
 /** Six hours at a ten-second sample. Enough to see a build tip the machine over. */
@@ -260,6 +275,38 @@ function extrasNumOrNull(value: number | null | undefined): number | null {
   return value !== null && value !== undefined && Number.isFinite(value) ? value : null;
 }
 
+/** Phase 5: most recent bandwidth rates for one machine, for the overview tiles. */
+export interface LatestRates {
+  atMs: number;
+  /** Milliseconds between atMs and the caller's now (never negative). */
+  ageMs: number;
+  diskReadBps: number | null;
+  diskWriteBps: number | null;
+  netRxBps: number | null;
+  netTxBps: number | null;
+}
+
+interface IoCounterReading {
+  atMs: number;
+  diskReadBytesTotal: number | null;
+  diskWriteBytesTotal: number | null;
+  netRxBytesTotal: number | null;
+  netTxBytesTotal: number | null;
+}
+
+/** A cumulative counter becomes a rate only over a forward delta; reset/wrap reads null. */
+function counterRateBps(current: number | null, previous: number | null, deltaMs: number): number | null {
+  if (current === null || previous === null || deltaMs <= 0) return null;
+  const deltaBytes = current - previous;
+  if (deltaBytes < 0) return null;
+  return (deltaBytes * 1000) / deltaMs;
+}
+
+/** Counter sanitizer for the store boundary: finite, non-negative numbers only. */
+function ioCounterOrNull(value: number | null | undefined): number | null {
+  return value !== null && value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 /** Disk use percent for one path from a sample's disks list, or null. */
 export function diskUsePercentForPath(
   disks: MemorySample["disks"] | undefined,
@@ -275,8 +322,11 @@ export class Store {
   private readonly insertEvent: Statement;
   private readonly insertMetric: Statement;
   private readonly insertExtras: Statement;
+  private readonly insertRates: Statement;
   /** Last accepted metric sample time per machine, keyed on sample.atMs (never wall clock). */
   private readonly lastMetricAtMs = new Map<string, number>();
+  /** Previous IO counters per machine (Phase 5), in-memory only: a restart reseeds with null rates. */
+  private readonly prevIoCounters = new Map<string, IoCounterReading>();
 
   private readonly db: Database;
 
@@ -301,6 +351,11 @@ export class Store {
          (machine_key, at_ms, io_wait_percent, avg_freq_mhz, fan_rpm,
           disk_root_use_percent, disk_storage_use_percent)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.insertRates = db.prepare(
+      `INSERT OR REPLACE INTO metric_rates
+         (machine_key, at_ms, disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -391,6 +446,42 @@ export class Store {
       diskUsePercentForPath(sample.disks, "/"),
       diskUsePercentForPath(sample.disks, "/mnt/storage"),
     );
+    // Phase 5 rates: delta the cumulative IO counters against the previous
+    // accepted sample for this machine. The first sample with IO data only
+    // seeds the counters (no rate row, so no fabricated first rate). A
+    // sample with no usable counter at all (TS fallback nulls, darwin)
+    // writes no row and leaves the previous reading untouched. A counter
+    // that went backwards (reset/wrap/reboot) reads null for that channel
+    // and the new value becomes the next delta base.
+    if (sample.io !== null && sample.io !== undefined) {
+      const current: IoCounterReading = {
+        atMs: sample.atMs,
+        diskReadBytesTotal: ioCounterOrNull(sample.io.diskReadBytesTotal),
+        diskWriteBytesTotal: ioCounterOrNull(sample.io.diskWriteBytesTotal),
+        netRxBytesTotal: ioCounterOrNull(sample.io.netRxBytesTotal),
+        netTxBytesTotal: ioCounterOrNull(sample.io.netTxBytesTotal),
+      };
+      const hasUsableCounter =
+        current.diskReadBytesTotal !== null ||
+        current.diskWriteBytesTotal !== null ||
+        current.netRxBytesTotal !== null ||
+        current.netTxBytesTotal !== null;
+      if (hasUsableCounter) {
+        const previous = this.prevIoCounters.get(key);
+        if (previous !== undefined) {
+          const deltaMs = current.atMs - previous.atMs;
+          this.insertRates.run(
+            key,
+            current.atMs,
+            counterRateBps(current.diskReadBytesTotal, previous.diskReadBytesTotal, deltaMs),
+            counterRateBps(current.diskWriteBytesTotal, previous.diskWriteBytesTotal, deltaMs),
+            counterRateBps(current.netRxBytesTotal, previous.netRxBytesTotal, deltaMs),
+            counterRateBps(current.netTxBytesTotal, previous.netTxBytesTotal, deltaMs),
+          );
+        }
+        this.prevIoCounters.set(key, current);
+      }
+    }
     this.lastMetricAtMs.set(key, sample.atMs);
     this.pruneIfDue(sample.atMs);
   }
@@ -437,6 +528,11 @@ export class Store {
     // metricsHistory points older than that therefore read null extras.
     this.db
       .prepare(`DELETE FROM metric_extras WHERE at_ms < ?`)
+      .run(nowMs - METRIC_RAW_RETENTION_MS);
+    // Phase 5 rates retire with the extras, same 48h horizon, no rollup:
+    // rollup history points therefore read null rates.
+    this.db
+      .prepare(`DELETE FROM metric_rates WHERE at_ms < ?`)
       .run(nowMs - METRIC_RAW_RETENTION_MS);
   }
 
@@ -496,9 +592,14 @@ export class Store {
                   AVG(e.avg_freq_mhz) AS avg_freq_mhz,
                   AVG(e.fan_rpm) AS fan_rpm,
                   AVG(e.disk_root_use_percent) AS disk_root_use_percent,
-                  AVG(e.disk_storage_use_percent) AS disk_storage_use_percent
+                  AVG(e.disk_storage_use_percent) AS disk_storage_use_percent,
+                  AVG(r.disk_read_bps) AS disk_read_bps,
+                  AVG(r.disk_write_bps) AS disk_write_bps,
+                  AVG(r.net_rx_bps) AS net_rx_bps,
+                  AVG(r.net_tx_bps) AS net_tx_bps
            FROM metric_samples s
            LEFT JOIN metric_extras e ON e.machine_key = s.machine_key AND e.at_ms = s.at_ms
+           LEFT JOIN metric_rates r ON r.machine_key = s.machine_key AND r.at_ms = s.at_ms
            WHERE s.machine_key = ? AND s.at_ms >= ? AND s.at_ms <= ?
            GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
         )
@@ -521,6 +622,10 @@ export class Store {
           fanRpm: row.fan_rpm,
           diskRootUsePercent: row.disk_root_use_percent,
           diskStorageUsePercent: row.disk_storage_use_percent,
+          diskReadBps: row.disk_read_bps,
+          diskWriteBps: row.disk_write_bps,
+          netRxBps: row.net_rx_bps,
+          netTxBps: row.net_tx_bps,
         })),
         resolutionMs: widthMs,
         source: "raw",
@@ -584,9 +689,14 @@ export class Store {
                 AVG(e.avg_freq_mhz) AS avg_freq_mhz,
                 AVG(e.fan_rpm) AS fan_rpm,
                 AVG(e.disk_root_use_percent) AS disk_root_use_percent,
-                AVG(e.disk_storage_use_percent) AS disk_storage_use_percent
+                AVG(e.disk_storage_use_percent) AS disk_storage_use_percent,
+                AVG(r.disk_read_bps) AS disk_read_bps,
+                AVG(r.disk_write_bps) AS disk_write_bps,
+                AVG(r.net_rx_bps) AS net_rx_bps,
+                AVG(r.net_tx_bps) AS net_tx_bps
          FROM metric_samples s
          LEFT JOIN metric_extras e ON e.machine_key = s.machine_key AND e.at_ms = s.at_ms
+         LEFT JOIN metric_rates r ON r.machine_key = s.machine_key AND r.at_ms = s.at_ms
          WHERE s.machine_key = ? AND s.at_ms >= ? AND s.at_ms <= ?
          GROUP BY bucket_ms ORDER BY bucket_ms ASC`,
       )
@@ -620,6 +730,11 @@ export class Store {
           fanRpm: null,
           diskRootUsePercent: null,
           diskStorageUsePercent: null,
+          // Rates are not rolled up either (Phase 5): null on rollup points.
+          diskReadBps: null,
+          diskWriteBps: null,
+          netRxBps: null,
+          netTxBps: null,
         })),
         ...rawRows.map((row) => ({
           atMs: row.bucket_ms ?? 0,
@@ -638,6 +753,10 @@ export class Store {
           fanRpm: row.fan_rpm,
           diskRootUsePercent: row.disk_root_use_percent,
           diskStorageUsePercent: row.disk_storage_use_percent,
+          diskReadBps: row.disk_read_bps,
+          diskWriteBps: row.disk_write_bps,
+          netRxBps: row.net_rx_bps,
+          netTxBps: row.net_tx_bps,
         })),
       ],
       resolutionMs: rollupWidthMs,
@@ -885,6 +1004,39 @@ export class Store {
         atMs: Math.round(startMs + index * widthMs),
         ok: !probed ? null : anyFailure[index] ? false : true,
       })),
+    };
+  }
+
+  /**
+   * Most recent bandwidth rates for a machine (Phase 5), or null when no
+   * rate row exists yet (fewer than two IO samples, or no IO source).
+   * `ageMs` ages the row against the caller's clock so the overview can
+   * tell a fresh guard interval from a stale one after a restart.
+   */
+  latestRates(machineKey: string, nowMs: number = Date.now()): LatestRates | null {
+    const key = normalizeMachineKey(machineKey);
+    const row = this.db
+      .prepare(
+        `SELECT at_ms, disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps
+         FROM metric_rates WHERE machine_key = ? ORDER BY at_ms DESC LIMIT 1`,
+      )
+      .get(key) as
+      | {
+          at_ms: number;
+          disk_read_bps: number | null;
+          disk_write_bps: number | null;
+          net_rx_bps: number | null;
+          net_tx_bps: number | null;
+        }
+      | undefined;
+    if (row === undefined) return null;
+    return {
+      atMs: row.at_ms,
+      ageMs: Math.max(0, nowMs - row.at_ms),
+      diskReadBps: row.disk_read_bps,
+      diskWriteBps: row.disk_write_bps,
+      netRxBps: row.net_rx_bps,
+      netTxBps: row.net_tx_bps,
     };
   }
 

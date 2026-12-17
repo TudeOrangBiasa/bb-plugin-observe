@@ -10,7 +10,7 @@
 // Guards: the tree is walked with the depth/node budgets from lib/ui-spec
 // (`validateSpecDepth`, `countNodes`, `SPEC_MAX_NODES`). An over-budget or
 // unknown node renders a muted placeholder instead of crashing the panel.
-import { useMemo, type ReactNode } from "react";
+import { useId, useMemo, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -70,6 +70,32 @@ function Placeholder() {
 
 /* ---------------- chart / sparkline painting ---------------- */
 
+/**
+ * Catmull-Rom to cubic Bezier conversion for one polyline segment.
+ * Endpoints are duplicated (prev of the first point is itself, next of
+ * the last point is itself), so the curve passes through every point.
+ */
+function smoothPathD(points: ReadonlyArray<readonly [number, number]>): string {
+  if (points.length < 2) return "";
+  let d = `M ${points[0][0]},${points[0][1]}`;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    const prev = i > 0 ? points[i - 1] : p0;
+    const next = i + 2 < points.length ? points[i + 2] : p1;
+    const c1x = p0[0] + (p1[0] - prev[0]) / 6;
+    const c1y = p0[1] + (p1[1] - prev[1]) / 6;
+    const c2x = p1[0] - (next[0] - p0[0]) / 6;
+    const c2y = p1[1] - (next[1] - p0[1]) / 6;
+    d += ` C ${c1x},${c1y} ${c2x},${c2y} ${p1[0]},${p1[1]}`;
+  }
+  return d;
+}
+
+function toneStrokeClass(tone: Tone): string {
+  return tone === "neutral" ? "text-muted-foreground" : toneText[tone];
+}
+
 function AreaLines({
   values,
   tone,
@@ -78,6 +104,8 @@ function AreaLines({
   min,
   max,
   filled,
+  smooth = false,
+  gradient = false,
 }: {
   values: readonly (number | null)[];
   tone: Tone;
@@ -86,6 +114,8 @@ function AreaLines({
   min: number;
   max: number;
   filled: boolean;
+  smooth?: boolean;
+  gradient?: boolean;
 }) {
   const all = values.filter((value): value is number => value !== null);
   const lo = Math.min(min, all.length > 0 ? Math.min(...all) : min);
@@ -96,27 +126,61 @@ function AreaLines({
   const segments = segmentsOf(values).map((segment) =>
     segment.map(([index, value]): [number, number] => [xOf(index), yOf(value)]),
   );
-  const strokeClass = tone === "neutral" ? "text-muted-foreground" : toneText[tone];
+  const strokeClass = toneStrokeClass(tone);
+  // Phase 5 gradient fill: one linearGradient per AreaLines instance,
+  // id from useId with colons stripped (React emits colons in the id,
+  // which are legal HTML but awkward in url(#...) references).
+  const useGradient = gradient && filled;
+  const rawGradientId = useId();
+  const gradientId = useGradient ? `ballast-grad-${rawGradientId.replace(/[^a-zA-Z0-9_-]/g, "")}` : null;
+  const fillProps = useGradient
+    ? { fill: `url(#${gradientId})`, className: strokeClass }
+    : { fill: "currentColor", className: cn(strokeClass, "opacity-15") };
   return (
     <>
+      {useGradient ? (
+        <defs>
+          <linearGradient id={gradientId ?? undefined} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="currentColor" stopOpacity={0.35} className={strokeClass} />
+            <stop offset="100%" stopColor="currentColor" stopOpacity={0.02} className={strokeClass} />
+          </linearGradient>
+        </defs>
+      ) : null}
       {segments.map((segment, segmentIndex) =>
         segment.length > 1 ? (
           <g key={segmentIndex}>
             {filled ? (
-              <polygon
-                points={`${segment[0][0]},${height} ${segment.map(([x, y]) => `${x},${y}`).join(" ")} ${segment[segment.length - 1][0]},${height}`}
-                fill="currentColor"
-                className={cn(strokeClass, "opacity-15")}
-              />
+              smooth ? (
+                <path
+                  d={`${smoothPathD(segment)} L ${segment[segment.length - 1][0]},${height} L ${segment[0][0]},${height} Z`}
+                  {...fillProps}
+                />
+              ) : (
+                <polygon
+                  points={`${segment[0][0]},${height} ${segment.map(([x, y]) => `${x},${y}`).join(" ")} ${segment[segment.length - 1][0]},${height}`}
+                  {...fillProps}
+                />
+              )
             ) : null}
-            <polyline
-              points={segment.map(([x, y]) => `${x},${y}`).join(" ")}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={1.5}
-              vectorEffect="non-scaling-stroke"
-              className={strokeClass}
-            />
+            {smooth ? (
+              <path
+                d={smoothPathD(segment)}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                vectorEffect="non-scaling-stroke"
+                className={strokeClass}
+              />
+            ) : (
+              <polyline
+                points={segment.map(([x, y]) => `${x},${y}`).join(" ")}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                vectorEffect="non-scaling-stroke"
+                className={strokeClass}
+              />
+            )}
           </g>
         ) : (
           <circle key={segmentIndex} cx={segment[0][0]} cy={segment[0][1]} r={2} fill="currentColor" className={strokeClass} />
@@ -132,6 +196,8 @@ function ChartView({ node }: { node: ChartNode }) {
   const first = node.series[0];
   const ariaLabel = `${first?.name ?? "Chart"}${node.unit !== undefined ? ` (${node.unit})` : ""}: ${node.labels[0] ?? ""} to ${node.labels[node.labels.length - 1] ?? ""}`;
   if (node.chartKind === "bar") {
+    // Phase 5: gradient fills and threshold lines intentionally do not
+    // apply to bars; per-bar tone fills (existing opacity classes) stay.
     const all = node.series.flatMap((entry) => entry.values).filter((value): value is number => value !== null);
     const max = Math.max(...all, 1);
     return (
@@ -153,11 +219,35 @@ function ChartView({ node }: { node: ChartNode }) {
       </div>
     );
   }
+  // Phase 5 axis labels: up to 5 evenly spaced node.labels under the
+  // plot. The viewBox grows by a 16-unit label strip; the plot keeps its
+  // CHART_HEIGHT so scaling of the series is unchanged. First label is
+  // start-anchored and last is end-anchored so text cannot overflow.
+  const showAxisLabels = node.axisLabels === true && node.labels.length > 0;
+  const viewHeight = showAxisLabels ? CHART_HEIGHT + 16 : CHART_HEIGHT;
+  const axisIndices: number[] = [];
+  if (showAxisLabels) {
+    const count = node.labels.length;
+    const wanted = count <= 5 ? node.labels.map((_, index) => index) : Array.from({ length: 5 }, (_, i) => Math.round((i * (count - 1)) / 4));
+    for (const index of wanted) {
+      if (!axisIndices.includes(index)) axisIndices.push(index);
+    }
+  }
+  // Phase 5 thresholds: dashed lines at the scaled y of each threshold
+  // value, skipped when outside the plot domain. Area/line only: this
+  // branch never runs for bars (gradient/thresholds intentionally do
+  // not apply to bar charts, whose per-bar opacity fills stay as-is).
+  const allValues = node.series.flatMap((entry) => entry.values).filter((value): value is number => value !== null);
+  const domainLo = allValues.length > 0 ? Math.min(0, ...allValues) : 0;
+  const domainHi = allValues.length > 0 ? Math.max(...allValues, 1) : 1;
+  const domainSpan = Math.max(1e-9, domainHi - domainLo);
+  const thresholdY = (value: number): number =>
+    Math.min(CHART_HEIGHT, Math.max(0, CHART_HEIGHT - ((value - domainLo) / domainSpan) * (CHART_HEIGHT - 4) - 2));
   return (
     <svg
-      viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
+      viewBox={`0 0 ${CHART_WIDTH} ${viewHeight}`}
       preserveAspectRatio="none"
-      className="h-24 w-full"
+      className={showAxisLabels ? "h-[7rem] w-full" : "h-24 w-full"}
       role="img"
       aria-label={ariaLabel}
     >
@@ -171,8 +261,35 @@ function ChartView({ node }: { node: ChartNode }) {
           min={0}
           max={Math.max(...entry.values.filter((value): value is number => value !== null), 1)}
           filled={node.chartKind === "area"}
+          smooth={node.smooth === true}
+          gradient={node.gradient === true}
         />
       ))}
+      {(node.thresholds ?? []).map((threshold, thresholdIndex) => {
+        if (!Number.isFinite(threshold.value) || threshold.value < domainLo || threshold.value > domainHi) return null;
+        const y = thresholdY(threshold.value);
+        const strokeClass = toneStrokeClass(threshold.tone ?? "warn");
+        return (
+          <g key={`threshold-${thresholdIndex}`}>
+            <line x1={0} x2={CHART_WIDTH} y1={y} y2={y} stroke="currentColor" strokeWidth={1} strokeDasharray="4 4" vectorEffect="non-scaling-stroke" className={strokeClass} />
+            {threshold.label !== undefined && threshold.label !== "" ? (
+              <text x={CHART_WIDTH - 2} y={y >= 12 ? y - 3 : y + 11} fontSize={10} textAnchor="end" fill="currentColor" className={strokeClass}>
+                {threshold.label}
+              </text>
+            ) : null}
+          </g>
+        );
+      })}
+      {axisIndices.map((index) => {
+        const label = node.labels[index];
+        const x = node.labels.length < 2 ? 0 : (index / (node.labels.length - 1)) * CHART_WIDTH;
+        const anchor = index === 0 ? "start" : index === node.labels.length - 1 ? "end" : "middle";
+        return (
+          <text key={`axis-${index}`} x={x} y={CHART_HEIGHT + 12} fontSize={10} textAnchor={anchor} fill="currentColor" className="text-muted-foreground">
+            {label}
+          </text>
+        );
+      })}
     </svg>
   );
 }
@@ -185,13 +302,6 @@ function SparklineView({ node }: { node: SparklineNode }) {
   const lo = node.min ?? (numeric.length > 0 ? Math.min(...numeric) : 0);
   const hi = node.max ?? (numeric.length > 0 ? Math.max(...numeric) : 1);
   const latest = node.latest ?? "--";
-  const span = Math.max(1e-9, hi - lo);
-  const xOf = (index: number): number => (node.values.length < 2 ? 0 : (index / (node.values.length - 1)) * SPARK_WIDTH);
-  const yOf = (value: number): number => SPARK_HEIGHT - ((value - lo) / span) * (SPARK_HEIGHT - 4) - 2;
-  const segments = segmentsOf(node.values).map((segment) =>
-    segment.map(([index, value]): [number, number] => [xOf(index), yOf(value)]),
-  );
-  const strokeClass = tone === "neutral" ? "text-muted-foreground" : toneText[tone];
   return (
     <div className="min-w-0">
       <div className="flex items-baseline justify-between gap-2">
@@ -208,27 +318,17 @@ function SparklineView({ node }: { node: SparklineNode }) {
           role="img"
           aria-label={`${node.label}: ${latest}`}
         >
-          {segments.map((segment, segmentIndex) =>
-            segment.length > 1 ? (
-              <g key={segmentIndex}>
-                <polygon
-                  points={`${segment[0][0]},${SPARK_HEIGHT} ${segment.map(([x, y]) => `${x},${y}`).join(" ")} ${segment[segment.length - 1][0]},${SPARK_HEIGHT}`}
-                  fill="currentColor"
-                  className={cn(strokeClass, "opacity-15")}
-                />
-                <polyline
-                  points={segment.map(([x, y]) => `${x},${y}`).join(" ")}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth={1.5}
-                  vectorEffect="non-scaling-stroke"
-                  className={strokeClass}
-                />
-              </g>
-            ) : (
-              <circle key={segmentIndex} cx={segment[0][0]} cy={segment[0][1]} r={2} fill="currentColor" className={toneText[tone]} />
-            ),
-          )}
+          <AreaLines
+            values={node.values}
+            tone={tone}
+            width={SPARK_WIDTH}
+            height={SPARK_HEIGHT}
+            min={lo}
+            max={hi}
+            filled
+            smooth={node.smooth === true}
+            gradient={node.gradient === true}
+          />
         </svg>
       )}
     </div>

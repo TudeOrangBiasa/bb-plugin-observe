@@ -103,6 +103,22 @@ export const diskSampleSchema = z.object({
 });
 export type DiskSample = z.infer<typeof diskSampleSchema>;
 
+/**
+ * Additive (Phase 5): cumulative bandwidth counters from the Go Linux core
+ * (io.go): whole-disk sectors read/written times 512 from /proc/diskstats,
+ * and rx/tx bytes summed over non-loopback interfaces from /proc/net/dev.
+ * Each counter is null when its source was unavailable; the whole object
+ * is absent/null on darwin and on the TS fallback (which fills nulls and
+ * does not parse /proc).
+ */
+export const ioCountersSchema = z.object({
+  diskReadBytesTotal: z.number().nullable(),
+  diskWriteBytesTotal: z.number().nullable(),
+  netRxBytesTotal: z.number().nullable(),
+  netTxBytesTotal: z.number().nullable(),
+});
+export type IoCounters = z.infer<typeof ioCountersSchema>;
+
 export const memorySampleSchema = z.object({
   atMs: z.number(),
   totalBytes: z.number(),
@@ -149,6 +165,12 @@ export const memorySampleSchema = z.object({
    * and on the TS fallback, which does not statfs.
    */
   disks: z.array(diskSampleSchema).nullable().optional(),
+  /**
+   * Additive and optional (Phase 5): cumulative IO counters (Go Linux
+   * core). Rates are derived in lib/store.ts from successive samples at
+   * record time; the sample itself only carries counters.
+   */
+  io: ioCountersSchema.nullable().optional(),
 });
 export type MemorySample = z.infer<typeof memorySampleSchema>;
 
@@ -382,6 +404,16 @@ export const dashboardPointSchema = z.object({
   gpuTempCelsius: z.number().nullable().optional(),
   gpuBusyPercent: z.number().nullable().optional(),
   vcnBusyPercent: z.number().nullable().optional(),
+  /**
+   * Additive (Phase 5): bytes/sec rates averaged over the guard interval
+   * between successive samples (lib/store.ts metric_rates). Present on
+   * points mapped from persisted metrics; absent on the in-memory ring
+   * buffer, where no counter delta has been computed yet.
+   */
+  diskReadBps: z.number().nullable().optional(),
+  diskWriteBps: z.number().nullable().optional(),
+  netRxBps: z.number().nullable().optional(),
+  netTxBps: z.number().nullable().optional(),
 });
 export type DashboardPoint = z.infer<typeof dashboardPointSchema>;
 
@@ -414,6 +446,16 @@ export const metricPointSchema = z.object({
   fanRpm: z.number().nullable().optional(),
   diskRootUsePercent: z.number().nullable().optional(),
   diskStorageUsePercent: z.number().nullable().optional(),
+  /**
+   * Additive (Phase 5) rates from metric_rates (lib/store.ts): averaged
+   * into raw buckets, null on rollup points (rates are not rolled up in
+   * this slice) and null when the counter delta was not computable
+   * (first sample, counter reset, missing source).
+   */
+  diskReadBps: z.number().nullable().optional(),
+  diskWriteBps: z.number().nullable().optional(),
+  netRxBps: z.number().nullable().optional(),
+  netTxBps: z.number().nullable().optional(),
 });
 export type MetricPoint = z.infer<typeof metricPointSchema>;
 
