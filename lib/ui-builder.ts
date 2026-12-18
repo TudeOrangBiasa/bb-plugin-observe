@@ -199,11 +199,15 @@ function consumerRow(consumer: Consumer, max: number, showComposition: boolean |
   if (consumer.processCount > 1) rest.push(`${consumer.processCount} procs`);
   rest.push(formatDuration(consumer.ageSeconds * 1000));
   const sub = joinConsumerSub(caption, rest);
+  // Labels can carry long process command lines (e.g. a Gradle daemon's
+  // full -cp argument list); the spec schema caps labels at 200 chars and
+  // the RPC output validation rejects the whole spec without this trim.
+  const label = consumer.label.length > 200 ? `${consumer.label.slice(0, 199)}…` : consumer.label;
   return {
     kind: "rows",
     rows: [
       {
-        label: consumer.label,
+        label,
         valueText: formatBytes(consumer.bytes),
         barPercent: barPercent(consumer.bytes, max),
         tone: "info",

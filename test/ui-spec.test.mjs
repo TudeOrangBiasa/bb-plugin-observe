@@ -471,6 +471,16 @@ test("builder overview: temp tones use cold/warm/critical scale, CPU sparkline i
   assert.ok(pairedRows.length >= 1, "expected at least one two-card row for desktop pairing");
 });
 
+test("builder overview: over-long consumer labels are trimmed to the spec cap", () => {
+  const longLabel = "java " + "x".repeat(300);
+  const spec = buildOverviewSpec(overviewInput({ consumers: [consumerFixture({ label: longLabel, bytes: 900 })] }));
+  const rows = collect(spec, "rows").flatMap((node) => node.rows);
+  const row = rows.find((entry) => entry.label.startsWith("java"));
+  assert.ok(row !== undefined);
+  assert.ok(row.label.length <= 200, `label length ${row.label.length}`);
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+});
+
 test("builder overview: donut, bar chart and High now card render, axis labels are short times", () => {
   const spec = buildOverviewSpec(
     overviewInput({
