@@ -17,8 +17,12 @@ import {
   HERO_TOOLTIPS,
   HISTORY_DEFAULT_RANGE_MS,
   buildActivitySpec,
+  buildErrorCalloutSpec,
   buildHeroSpec,
+  buildMachineChoiceSpec,
   buildOverviewSpec,
+  buildReliefResultSpec,
+  buildReliefSummarySpec,
   buildServicesSpec,
   buildThreadsSpec,
   calendarizeStrip90,
@@ -426,8 +430,17 @@ test("every builder output parses, fits depth, and only emits whitelisted button
     ),
     buildServicesSpec({ monitors: [monitorFixture()], nowMs: NOW }),
     buildServicesSpec({ monitors: [], nowMs: NOW }),
+    buildMachineChoiceSpec({
+      machines: [
+        { id: "local", name: "This machine", local: true, reachable: true },
+        { id: "mac", name: "Mac", local: false, reachable: false },
+      ],
+      selectedId: "local",
+    }),
+    buildErrorCalloutSpec("boom", "overview"),
+    buildErrorCalloutSpec("boom spec", "spec"),
   ];
-  const whitelist = new Set(["range", "tab", "refresh", "monitor-toggle", "monitor-edit", "plan-refresh", "diagnose"]);
+  const whitelist = new Set(["range", "tab", "refresh", "monitor-toggle", "monitor-edit", "plan-refresh", "diagnose", "choice", "dismiss"]);
   for (const spec of outputs) {
     assert.equal(uiNodeSchema.safeParse(spec).success, true, JSON.stringify(spec).slice(0, 200));
     assert.equal(validateSpecDepth(spec), true);
@@ -480,6 +493,35 @@ test("builder services: Last status metric carries code, down duration and probe
   assert.equal(metric.value, "500");
   assert.match(metric.note ?? "", /down /);
   assert.equal(metric.tone, "critical");
+});
+
+test("builder relief: summary and result specs carry totals and per-item rows without actions", () => {
+  const plan = { builtAtMs: NOW, candidates: [], safeBytes: 900, disruptiveBytes: 100 };
+  const summary = buildReliefSummarySpec(plan);
+  assert.equal(summary.kind, "card");
+  assert.equal(summary.title, "Plan summary");
+  const summaryMetrics = collect(summary, "metric");
+  assert.deepEqual(summaryMetrics.map((m) => m.label), ["Safe to free", "Disruptive"]);
+  const result = buildReliefResultSpec(
+    {
+      dryRun: true,
+      succeeded: 1,
+      failed: 1,
+      bytesFreed: 500,
+      items: [
+        { id: "a", label: "old browser", ok: true, bytes: 500, detail: "stopped" },
+        { id: "b", label: "busy worker", ok: false, bytes: 0, detail: "refused" },
+      ],
+    },
+    true,
+  );
+  assert.equal(result.title, "Dry run result");
+  const texts = collect(result, "text").map((n) => n.body).join(" ");
+  assert.match(texts, /previous plan/);
+  const rows = collect(result, "rows").flatMap((n) => n.rows);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].label, "old browser");
+  assert.equal(collect(result, "button").length, 0);
 });
 
 test("builder consumers: deleted exe reason appears in the sub line", () => {
@@ -892,4 +934,128 @@ test("builder services: up monitors get no Needs attention card and no diagnose 
   );
   const texts = collect(first, "text").map((node) => node.body);
   assert.ok(texts.every((body) => !body.includes("Quiet service")), texts.join(" | "));
+});
+
+/* ---------------- choice and callout nodes ---------------- */
+
+test("ui-spec: choice node parses, options are bounded 1..50 and unique, unknown fields and actions are rejected", () => {
+  const choice = {
+    kind: "choice",
+    label: "Machine",
+    options: [
+      { value: "local", label: "This machine" },
+      { value: "mac", label: "Mac (unreachable)" },
+    ],
+    value: "local",
+    actionId: "machine",
+  };
+  const parsed = uiNodeSchema.safeParse(choice);
+  assert.equal(parsed.success, true);
+  assert.deepEqual(parsed.data, choice);
+  // Leaf node: the generic countNodes/specDepth recursion needs no case.
+  assert.equal(countNodes(choice), 1);
+  assert.equal(specDepth(choice), 1);
+
+  assert.equal(uiNodeSchema.safeParse({ ...choice, options: [] }).success, false);
+  const fifty = Array.from({ length: 50 }, (_, i) => ({ value: `m${i}`, label: `M${i}` }));
+  assert.equal(uiNodeSchema.safeParse({ ...choice, options: fifty, value: "m49" }).success, true);
+  assert.equal(
+    uiNodeSchema.safeParse({ ...choice, options: [...fifty, { value: "m50", label: "M50" }], value: "m50" }).success,
+    false,
+  );
+  assert.equal(
+    uiNodeSchema.safeParse({
+      ...choice,
+      options: [
+        { value: "local", label: "A" },
+        { value: "local", label: "B" },
+      ],
+    }).success,
+    false,
+  );
+  assert.equal(uiNodeSchema.safeParse({ ...choice, extra: true }).success, false);
+  assert.equal(uiNodeSchema.safeParse({ ...choice, options: [{ value: "x".repeat(129), label: "A" }] }).success, false);
+
+  assert.equal(uiActionSchema.safeParse({ type: "choice", id: "machine", value: "mac" }).success, true);
+  assert.equal(uiActionSchema.safeParse({ type: "choice", id: "machine" }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "choice", id: "machine", value: "" }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "dismiss", id: "dismiss-error" }).success, true);
+  assert.equal(uiActionSchema.safeParse({ type: "dismiss" }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "teleport", id: "machine", value: "mac" }).success, false);
+});
+
+test("ui-spec: callout node parses minimally and fully, and rejects unknown fields and over-long bodies", () => {
+  const minimal = { kind: "callout", body: "Something stale" };
+  assert.equal(uiNodeSchema.safeParse(minimal).success, true);
+  assert.equal(countNodes(minimal), 1);
+  assert.equal(specDepth(minimal), 1);
+
+  const full = {
+    kind: "callout",
+    tone: "critical",
+    title: "Could not refresh",
+    body: "network down",
+    dismissActionId: "dismiss-error",
+  };
+  const parsed = uiNodeSchema.safeParse(full);
+  assert.equal(parsed.success, true);
+  assert.deepEqual(parsed.data, full);
+  assert.equal(uiNodeSchema.safeParse({ ...full, extra: true }).success, false);
+  assert.equal(uiNodeSchema.safeParse({ ...full, body: "x".repeat(1001) }).success, false);
+  assert.equal(uiNodeSchema.safeParse({ ...full, dismissActionId: "" }).success, false);
+});
+
+test("builder machine choice: maps machines with the unreachable suffix, selected value and machine actionId", () => {
+  const spec = buildMachineChoiceSpec({
+    machines: [
+      { id: "local", name: "This machine", local: true, reachable: true },
+      { id: "mac", name: "Mac", local: false, reachable: false },
+      { id: "linux-box", name: "Linux box", local: false },
+    ],
+    selectedId: "mac",
+  });
+  assert.deepEqual(spec, {
+    kind: "choice",
+    label: "Machine",
+    options: [
+      { value: "local", label: "This machine" },
+      { value: "mac", label: "Mac (unreachable)" },
+      { value: "linux-box", label: "Linux box" },
+    ],
+    value: "mac",
+    actionId: "machine",
+  });
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+
+  const many = Array.from({ length: 55 }, (_, i) => ({
+    id: `m${i}`,
+    name: `Machine ${i}`,
+    local: i === 0,
+  }));
+  const capped = buildMachineChoiceSpec({ machines: many, selectedId: "m54" });
+  assert.equal(capped.options.length, 50);
+  assert.equal(capped.value, "m54");
+  assert.ok(capped.options.some((option) => option.value === "m54"));
+  assert.equal(uiNodeSchema.safeParse(capped).success, true);
+});
+
+test("builder error callout: critical tone, refresh title, body truncated at 300 and dismiss id, for both contexts", () => {
+  assert.deepEqual(buildErrorCalloutSpec("boom", "overview"), {
+    kind: "callout",
+    tone: "critical",
+    title: "Could not refresh",
+    body: "boom",
+    dismissActionId: "dismiss-error",
+  });
+
+  const long = buildErrorCalloutSpec("x".repeat(400), "spec");
+  assert.equal(long.kind, "callout");
+  assert.equal(long.tone, "critical");
+  assert.equal(long.title, "Could not refresh");
+  assert.equal(long.dismissActionId, "dismiss-error");
+  assert.equal(long.body.length, 300);
+  assert.ok(long.body.startsWith("x".repeat(299)));
+  assert.ok(long.body.endsWith("…"));
+  assert.equal(uiNodeSchema.safeParse(long).success, true);
+  assert.equal(uiNodeSchema.safeParse(buildErrorCalloutSpec("boom", "overview")).success, true);
 });

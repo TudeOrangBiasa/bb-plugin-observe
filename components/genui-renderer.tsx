@@ -564,9 +564,50 @@ function HeatmapView({ node }: { node: HeatmapNode }) {
   );
 }
 
+type ChoiceNode = Extract<UiNode, { kind: "choice" }>;
+
+function ChoiceView({
+  node,
+  onAction,
+  disabled,
+}: {
+  node: ChoiceNode;
+  onAction: (action: UiAction) => void;
+  disabled: boolean;
+}) {
+  const rawId = useId();
+  const selectId = `ballast-choice-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const hasLabel = node.label !== undefined && node.label !== "";
+  return (
+    <div className="flex items-center gap-2">
+      {hasLabel ? (
+        <label htmlFor={selectId} className="shrink-0 text-xs font-medium text-muted-foreground">
+          {node.label}
+        </label>
+      ) : null}
+      <select
+        id={selectId}
+        aria-label={hasLabel ? undefined : node.actionId}
+        value={node.value}
+        disabled={disabled}
+        onChange={(event) =>
+          onAction({ type: "choice", id: node.actionId, value: event.target.value })
+        }
+        className="h-8 w-full max-w-56 rounded-md border border-input bg-transparent px-2 text-sm"
+      >
+        {node.options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
 /* ---------------- node rendering ---------------- */
 
-const GROW_KINDS = new Set(["sparkline", "metric", "stack", "text", "gauge", "segmented", "chart", "rows", "strip", "card", "heatmap"]);
+const GROW_KINDS = new Set(["sparkline", "metric", "stack", "text", "gauge", "segmented", "chart", "rows", "strip", "card", "heatmap", "choice"]);
 
 interface RenderContext {
   onAction: (action: UiAction) => void;
@@ -597,6 +638,8 @@ function childKey(parentPath: string, child: UiNode, index: number): string {
   ) {
     hint = child.label;
   } else if (child.kind === "chart") hint = child.series[0]?.name ?? "";
+  else if (child.kind === "choice") hint = child.label ?? child.actionId;
+  else if (child.kind === "callout") hint = child.title ?? child.body.slice(0, 24);
   else if (child.kind === "text") hint = child.body.slice(0, 24);
   return `${parentPath}/${index}:${child.kind}:${hint}`;
 }
@@ -860,6 +903,47 @@ function renderNode(
         >
           {node.label}
         </Button>
+      );
+    }
+    case "choice": {
+      const current: UiAction = { type: "choice", id: node.actionId, value: node.value };
+      return (
+        <ChoiceView
+          node={node}
+          disabled={ctx.disabledForAction?.(current) ?? false}
+          onAction={ctx.onAction}
+        />
+      );
+    }
+    case "callout": {
+      const tone = toneOf(node.tone);
+      const dismissId = node.dismissActionId;
+      const hasTitle = node.title !== undefined && node.title !== "";
+      return (
+        <div
+          role={tone === "warn" || tone === "critical" ? "alert" : "status"}
+          className={cn("rounded-md border px-3 py-2.5", toneBorder[tone], toneTrack[tone])}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              {hasTitle ? (
+                <p className={cn("text-sm font-medium", toneText[tone])}>{node.title}</p>
+              ) : null}
+              <p className="mt-0.5 text-xs leading-snug text-muted-foreground">{node.body}</p>
+            </div>
+            {dismissId !== undefined ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="shrink-0"
+                onClick={() => ctx.onAction({ type: "dismiss", id: dismissId })}
+              >
+                Dismiss
+              </Button>
+            ) : null}
+          </div>
+        </div>
       );
     }
     default:
