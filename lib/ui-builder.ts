@@ -21,7 +21,7 @@ import type {
   Pressure,
   ProcessKind,
 } from "./contract";
-import { formatAgo, formatBps, formatBytes, formatDuration, formatPercent } from "./format";
+import { formatAgo, formatBps, formatBytes, formatDuration, formatPercent, formatRate } from "./format";
 import { dashboardPointFromMetricPoint } from "./dashboard-history";
 import { headroomBytesAtUsedPercent } from "./pressure";
 import { barPercent, kindLabel, levelTone, type Tone } from "./ui";
@@ -119,6 +119,18 @@ export function calendarizeStrip90(
   return weeks;
 }
 
+/**
+ * Thermal colour scale shared by the hero tiles and the dashboard
+ * sparklines: blue cold, warm yellow normal, red hot. Null (no sensor
+ * reading) is neutral.
+ */
+export function thermalTone(celsius: number | null): Tone {
+  if (celsius === null) return "neutral";
+  if (celsius >= 75) return "critical";
+  if (celsius >= 40) return "warm";
+  return "cold";
+}
+
 /** Phase 6: fixed bin count for the overview headroom distribution histogram. */
 export const HEADROOM_HISTOGRAM_BINS = 12;
 
@@ -196,6 +208,7 @@ function consumerRow(consumer: Consumer, max: number, showComposition: boolean |
   }
   if (consumer.port !== null) rest.push(`port ${consumer.port}`);
   if (consumer.parentPid <= 1 && consumer.rootPid > 1) rest.push("orphan");
+  if (consumer.deletedExe === true) rest.push("deleted exe");
   if (consumer.processCount > 1) rest.push(`${consumer.processCount} procs`);
   rest.push(formatDuration(consumer.ageSeconds * 1000));
   const sub = joinConsumerSub(caption, rest);
@@ -231,6 +244,220 @@ function consumersRowsNode(
   const flat = consumers.map((consumer) => consumerRow(consumer, max, showComposition));
   const rows = flat.flatMap((node) => (node.kind === "rows" ? node.rows : []));
   return { kind: "rows", title, hint, rows };
+}
+
+/* ------------------------------------------------------------------ */
+/* hero (PressureBand tiles, spec-driven)                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One-sentence plain-language tooltips for the hero metric tiles: what the
+ * number means and when it should worry you. Bounded by the ui-spec tooltip
+ * schema (max 200 chars); the renderer reads the field defensively.
+ */
+export const HERO_TOOLTIPS = {
+  headroom:
+    "Free memory available before the machine must compress or page to disk, so low headroom means new work gets slow fast.",
+  compressed:
+    "Memory squeezed to fit more in RAM, so a large or growing value means the kernel is working hard to keep up.",
+  swap: "Memory spilled to disk because RAM ran out, so a rising swap total means the machine is paying disk latency.",
+  pagingIn:
+    "Memory being read back from disk right now, so sustained paging in means apps stall waiting on disk.",
+  cpuTemp:
+    "Processor temperature, so sustained heat in the critical tone means thermal throttling is likely costing speed.",
+  gpuTemp:
+    "Graphics processor temperature, so sustained heat in the critical tone means the GPU is throttling under load.",
+} as const;
+
+/** Truncate to the `text` node body bound (1000) with an ellipsis. */
+function boundBodyText(text: string): string {
+  return text.length > 1000 ? `${text.slice(0, 999).trimEnd()}…` : text;
+}
+
+/** Truncate a diagnose topic to the action schema bound (80), never empty. */
+function shortDiagnoseTopic(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed === "") return "memory pressure";
+  return trimmed.length > 80 ? `${trimmed.slice(0, 79).trimEnd()}…` : trimmed;
+}
+
+/**
+ * Spec-driven hero for the pinned pressure band: metric tiles (headroom,
+ * compressed, swap, paging in, CPU/GPU temp when sensed) with tooltips, a
+ * segmented composition bar, and text nodes for the pressure signals (or
+ * the reason when no signal graded). The stack children are, in order:
+ * [0] tiles row, [1] segmented composition, [2..] signal/reason texts. The
+ * app shell splits them into the header tile grid and the collapsible
+ * details region so the mobile collapse behaviour is preserved. Values,
+ * notes and tones match the old handwritten PressureBand tiles exactly;
+ * the segmented legend shows percents where the old bar showed bytes.
+ */
+export function buildHeroSpec(pressure: Pressure): UiNode {
+  const { sample } = pressure;
+  const tone = levelTone(pressure.level);
+  const temp = sample.temp;
+  const gpuHint =
+    temp?.vcnBusyPercent !== null && temp?.vcnBusyPercent !== undefined
+      ? `VCN ${temp.vcnBusyPercent}%`
+      : temp?.gpuBusyPercent !== null && temp?.gpuBusyPercent !== undefined
+        ? `GPU busy ${temp.gpuBusyPercent}%`
+        : undefined;
+
+  const tiles: UiNode[] = [
+    {
+      kind: "metric",
+      label: "Headroom",
+      value: formatBytes(sample.headroomBytes),
+      note: "before it pages",
+      tone,
+      tooltip: HERO_TOOLTIPS.headroom,
+    },
+    {
+      kind: "metric",
+      label: "Compressed",
+      value: formatBytes(sample.compressedBytes),
+      ...(sample.compressionRatio > 1
+        ? { note: `${sample.compressionRatio.toFixed(1)}x squeeze` }
+        : {}),
+      tooltip: HERO_TOOLTIPS.compressed,
+    },
+    {
+      kind: "metric",
+      label: "Swap",
+      value: formatBytes(sample.swapUsedBytes),
+      note: `of ${formatBytes(sample.swapTotalBytes)}`,
+      tooltip: HERO_TOOLTIPS.swap,
+    },
+    {
+      kind: "metric",
+      label: "Paging in",
+      value: sample.swapInRate > 0 ? formatRate(sample.swapInRate) : "—",
+      tone: sample.swapInRate > 0 ? "warn" : "neutral",
+      note: sample.swapInRate > 0 ? "reading memory off disk" : "not paging",
+      tooltip: HERO_TOOLTIPS.pagingIn,
+    },
+  ];
+  if (temp?.cpuCelsius !== null && temp?.cpuCelsius !== undefined) {
+    tiles.push({
+      kind: "metric",
+      label: "CPU temp",
+      value: `${temp.cpuCelsius.toFixed(1)}°C`,
+      tone: thermalTone(temp.cpuCelsius),
+      ...(temp.source !== null && temp.source !== undefined ? { note: temp.source } : {}),
+      tooltip: HERO_TOOLTIPS.cpuTemp,
+    });
+  }
+  if (temp?.gpuCelsius !== null && temp?.gpuCelsius !== undefined) {
+    tiles.push({
+      kind: "metric",
+      label: "GPU temp",
+      value: `${temp.gpuCelsius.toFixed(1)}°C`,
+      tone: thermalTone(temp.gpuCelsius),
+      ...(gpuHint !== undefined ? { note: gpuHint } : {}),
+      tooltip: HERO_TOOLTIPS.gpuTemp,
+    });
+  }
+
+  const total = Math.max(1, sample.totalBytes);
+  const pct = (bytes: number): number => (bytes / total) * 100;
+  const componentSegments = (
+    [
+      { label: "App memory", bytes: sample.appBytes, tone },
+      { label: "Wired", bytes: sample.wiredBytes, tone },
+      { label: "Compressed", bytes: sample.compressedBytes, tone },
+      { label: "Cached files", bytes: sample.cachedFileBytes, tone: "neutral" as Tone },
+    ] as const
+  )
+    .filter((segment) => segment.bytes > 0)
+    .map((segment) => ({ label: segment.label, percent: pct(segment.bytes), tone: segment.tone }));
+  const segments =
+    componentSegments.length > 0 ? componentSegments : [{ label: "Free", percent: 100, tone: "neutral" as Tone }];
+
+  const signalTexts: UiNode[] =
+    pressure.signals.length > 0
+      ? pressure.signals.map((signal) => ({
+          kind: "text" as const,
+          body: boundBodyText(signal.detail),
+          tone: levelTone(signal.level),
+          size: "sm" as const,
+        }))
+      : [{ kind: "text", body: boundBodyText(pressure.reason), tone: "neutral", size: "sm" }];
+
+  return {
+    kind: "stack",
+    children: [{ kind: "row", children: tiles }, { kind: "segmented", segments }, ...signalTexts],
+  };
+}
+
+/**
+ * Diagnostics card for the overview, present only when something is wrong:
+ * pressure signals graded, or consumers on the attention/high-now lists.
+ * Every line is derived from the existing signals, reason, and consumer
+ * lists; no diagnosis is invented. The single button hands a short topic
+ * to an agent through the existing escalate RPC (note=topic in app.tsx).
+ */
+function diagnosticsCard(
+  pressure: Pressure,
+  attentionConsumers: readonly Consumer[],
+  highNowConsumers: readonly Consumer[],
+): UiNode | null {
+  if (pressure.signals.length === 0 && attentionConsumers.length === 0 && highNowConsumers.length === 0) {
+    return null;
+  }
+  const topic = shortDiagnoseTopic(
+    pressure.signals.length > 0
+      ? pressure.signals[0].detail
+      : attentionConsumers.length > 0
+        ? `Needs attention: ${attentionConsumers[0].label}`
+        : highNowConsumers.length > 0
+          ? `High now: ${highNowConsumers[0].label}`
+          : pressure.reason,
+  );
+  const children: UiNode[] = [];
+  if (pressure.signals.length > 0) {
+    for (const signal of pressure.signals) {
+      children.push({
+        kind: "text",
+        body: boundBodyText(signal.detail),
+        tone: levelTone(signal.level),
+        size: "sm",
+      });
+    }
+  } else {
+    children.push({ kind: "text", body: boundBodyText(pressure.reason), tone: "neutral", size: "sm" });
+  }
+  if (attentionConsumers.length > 0) {
+    const count = attentionConsumers.length;
+    children.push({
+      kind: "text",
+      body: `${count} consumer group${count === 1 ? " needs" : "s need"} attention (hot, orphaned, or a deleted executable).`,
+      tone: "warn",
+      size: "sm",
+    });
+  }
+  if (highNowConsumers.length > 0) {
+    const count = highNowConsumers.length;
+    children.push({
+      kind: "text",
+      body: `${count} consumer group${count === 1 ? " is" : "s are"} busy or heavy right now.`,
+      tone: "neutral",
+      size: "sm",
+    });
+  }
+  children.push({
+    kind: "text",
+    body: `Recommended next step: ask an agent to diagnose: ${topic}`,
+    tone: "neutral",
+    size: "sm",
+  });
+  children.push({
+    kind: "button",
+    label: "Diagnose with an agent",
+    action: { type: "diagnose", topic },
+    variant: "outline",
+    ariaLabel: `Diagnose with an agent: ${topic}`,
+  });
+  return { kind: "card", title: "Diagnostics", children };
 }
 
 /* ------------------------------------------------------------------ */
@@ -448,10 +675,8 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
       : undefined;
   // Thermal color scale: blue cold, warm yellow normal, red hot. The old
   // warn-at-65 scale kept tropical idle machines permanently red-ish.
-  const tempToneFor = (celsius: number | null): Tone =>
-    celsius === null ? "neutral" : celsius >= 75 ? "critical" : celsius >= 40 ? "warm" : "cold";
-  const tempTone: Tone = tempToneFor(tempLatest);
-  const gpuTempTone: Tone = tempToneFor(gpuTempLatest);
+  const tempTone: Tone = thermalTone(tempLatest);
+  const gpuTempTone: Tone = thermalTone(gpuTempLatest);
 
   const sparklineStack = (node: UiNode, note?: string): UiNode =>
     note === undefined
@@ -736,6 +961,15 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
   }
 
   const attentionConsumers = input.consumers.filter(consumerNeedsAttention);
+  const highNowConsumers = input.consumers.filter(
+    (consumer) => !attentionConsumers.includes(consumer) && consumerIsHigh(consumer, sample.totalBytes),
+  );
+
+  const diagnostics = diagnosticsCard(pressure, attentionConsumers, highNowConsumers);
+  if (diagnostics !== null) {
+    children.push(diagnostics);
+  }
+
   if (attentionConsumers.length > 0) {
     children.push(
       consumersRowsNode(
@@ -747,9 +981,6 @@ export function buildOverviewSpec(input: OverviewSpecInput): UiNode {
     );
   }
 
-  const highNowConsumers = input.consumers.filter(
-    (consumer) => !attentionConsumers.includes(consumer) && consumerIsHigh(consumer, sample.totalBytes),
-  );
   if (highNowConsumers.length > 0) {
     children.push(
       consumersRowsNode(
@@ -944,6 +1175,25 @@ export function buildServicesSpec(input: ServicesSpecInput): UiNode {
                     ? "warn"
                     : "neutral",
           },
+          {
+            kind: "metric",
+            label: "Last status",
+            value:
+              monitor.lastStatusCode !== null
+                ? `${monitor.lastStatusCode}`
+                : monitor.lastOk === false
+                  ? "error"
+                  : "--",
+            note:
+              monitor.downSinceMs !== null
+                ? `down ${formatAgo(monitor.downSinceMs, nowMs)}`
+                : view.lastError
+                  ? view.lastError.length > 60
+                    ? `${view.lastError.slice(0, 59)}…`
+                    : view.lastError
+                  : undefined,
+            tone: monitor.lastOk === false ? "critical" : monitor.lastOk === true ? "good" : "neutral",
+          },
           { kind: "metric", label: "Uptime 24h", value: formatUptime(view.uptime24h), tone: "neutral" },
           { kind: "metric", label: "Uptime 7d", value: formatUptime(view.uptime7d), tone: "neutral" },
           { kind: "metric", label: "Interval", value: `${monitor.intervalSec}s`, tone: "neutral" },
@@ -977,6 +1227,36 @@ export function buildServicesSpec(input: ServicesSpecInput): UiNode {
     );
     return { kind: "card", title: monitor.name, children };
   });
+
+  // Services diagnostics affordance: when any monitor is down, prepend a
+  // summary card with one line per down monitor (name, state, failures and
+  // downtime from the existing monitor fields) and one diagnose button per
+  // down monitor (topic = monitor name, bounded by the action schema).
+  // Per-monitor cards keep their existing Edit/Pause buttons unchanged.
+  const downMonitors = orderedMonitors.filter((view) => view.state === "down");
+  if (downMonitors.length > 0) {
+    const attentionChildren: UiNode[] = downMonitors.map((view) => {
+      const parts: string[] = [view.monitor.name, STATE_META[view.state].label];
+      if (view.monitor.consecutiveFailures > 0) {
+        parts.push(`${view.monitor.consecutiveFailures} failures`);
+      }
+      if (view.monitor.downSinceMs !== null) {
+        parts.push(`down for ${formatDuration(Math.max(0, nowMs - view.monitor.downSinceMs))}`);
+      }
+      return { kind: "text", body: boundBodyText(parts.join(" · ")), tone: "critical", size: "sm" } as UiNode;
+    });
+    attentionChildren.push({
+      kind: "row",
+      children: downMonitors.map((view) => ({
+        kind: "button" as const,
+        label: "Diagnose",
+        action: { type: "diagnose" as const, topic: shortDiagnoseTopic(view.monitor.name) },
+        variant: "outline" as const,
+        ariaLabel: `Diagnose ${view.monitor.name}`,
+      })),
+    });
+    cards.unshift({ kind: "card", title: "Needs attention", children: attentionChildren });
+  }
 
   return { kind: "stack", children: cards };
 }

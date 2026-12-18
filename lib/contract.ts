@@ -637,6 +637,8 @@ export const monitorWithUptimeSchema = z.object({
   strip90: z.array(monitorStripPointSchema).optional(),
   lastLatencyMs: z.number().nullable(),
   lastCheckedAtMs: z.number().nullable(),
+  /** Latest probe error text (network failures), null when the last probe got an HTTP response. */
+  lastError: z.string().nullable().optional(),
 });
 export type MonitorWithUptime = z.infer<typeof monitorWithUptimeSchema>;
 

@@ -39,6 +39,16 @@ function toneOf(tone: Tone | undefined): Tone {
   return tone ?? "neutral";
 }
 
+/**
+ * Defensive tooltip read: older spec builds may not carry the field, so it
+ * is read through a narrow structural cast and treated as absent when it is
+ * not a non-empty string. Rendering is identical when tooltip is absent.
+ */
+function tooltipOf(node: unknown): string | undefined {
+  const tooltip = (node as { tooltip?: string }).tooltip;
+  return typeof tooltip === "string" && tooltip !== "" ? tooltip : undefined;
+}
+
 const SERIES_TONES: Tone[] = ["info", "good", "warn", "critical", "neutral"];
 const CHART_WIDTH = 600;
 const CHART_HEIGHT = 96;
@@ -140,14 +150,34 @@ function AreaLines({
   smooth?: boolean;
   gradient?: boolean;
 }) {
-  const all = values.filter((value): value is number => value !== null);
-  const lo = Math.min(min, all.length > 0 ? Math.min(...all) : min);
-  const top = Math.max(max, all.length > 0 ? Math.max(...all) : max);
-  const span = Math.max(1e-9, top - lo);
-  const xOf = (index: number): number => (values.length < 2 ? 0 : (index / (values.length - 1)) * width);
-  const yOf = (value: number): number => height - ((value - lo) / span) * (height - 4) - 2;
-  const segments = segmentsOf(values).map((segment) =>
-    segment.map(([index, value]): [number, number] => [xOf(index), yOf(value)]),
+  // Memoized on the geometry inputs: a re-render with the same values
+  // array (host state change, no new poll) reuses the scaled segments and
+  // path strings instead of recomputing smoothing and joins. Keyed by
+  // values identity plus the domain/size inputs that change the output.
+  const segments = useMemo(
+    () => {
+      const all = values.filter((value): value is number => value !== null);
+      const lo = Math.min(min, all.length > 0 ? Math.min(...all) : min);
+      const top = Math.max(max, all.length > 0 ? Math.max(...all) : max);
+      const span = Math.max(1e-9, top - lo);
+      const xOf = (index: number): number => (values.length < 2 ? 0 : (index / (values.length - 1)) * width);
+      const yOf = (value: number): number => height - ((value - lo) / span) * (height - 4) - 2;
+      return segmentsOf(values).map((segment) =>
+        segment.map(([index, value]): [number, number] => [xOf(index), yOf(value)]),
+      );
+    },
+    [values, width, height, min, max],
+  );
+  // One path/points string per segment, shared by the fill and the stroke
+  // below. Previously a smooth filled series ran smoothPathD twice (fill
+  // and stroke) and a non-smooth one joined the same points twice.
+  const geometry = useMemo(
+    () =>
+      segments.map((segment) => ({
+        line: smooth ? smoothPathD(segment) : "",
+        points: smooth ? "" : segment.map(([x, y]) => `${x},${y}`).join(" "),
+      })),
+    [segments, smooth],
   );
   const strokeClass = toneStrokeClass(tone);
   // Phase 5 gradient fill: one linearGradient per AreaLines instance,
@@ -169,25 +199,26 @@ function AreaLines({
           </linearGradient>
         </defs>
       ) : null}
-      {segments.map((segment, segmentIndex) =>
-        segment.length > 1 ? (
+      {segments.map((segment, segmentIndex) => {
+        const geo = geometry[segmentIndex];
+        return segment.length > 1 ? (
           <g key={segmentIndex}>
             {filled ? (
               smooth ? (
                 <path
-                  d={`${smoothPathD(segment)} L ${segment[segment.length - 1][0]},${height} L ${segment[0][0]},${height} Z`}
+                  d={`${geo.line} L ${segment[segment.length - 1][0]},${height} L ${segment[0][0]},${height} Z`}
                   {...fillProps}
                 />
               ) : (
                 <polygon
-                  points={`${segment[0][0]},${height} ${segment.map(([x, y]) => `${x},${y}`).join(" ")} ${segment[segment.length - 1][0]},${height}`}
+                  points={`${segment[0][0]},${height} ${geo.points} ${segment[segment.length - 1][0]},${height}`}
                   {...fillProps}
                 />
               )
             ) : null}
             {smooth ? (
               <path
-                d={smoothPathD(segment)}
+                d={geo.line}
                 fill="none"
                 stroke="currentColor"
                 strokeWidth={1.5}
@@ -196,7 +227,7 @@ function AreaLines({
               />
             ) : (
               <polyline
-                points={segment.map(([x, y]) => `${x},${y}`).join(" ")}
+                points={geo.points}
                 fill="none"
                 stroke="currentColor"
                 strokeWidth={1.5}
@@ -207,8 +238,8 @@ function AreaLines({
           </g>
         ) : (
           <circle key={segmentIndex} cx={segment[0][0]} cy={segment[0][1]} r={2} fill="currentColor" className={strokeClass} />
-        ),
-      )}
+        );
+      })}
     </>
   );
 }
@@ -434,12 +465,13 @@ type SparklineNode = Extract<UiNode, { kind: "sparkline" }>;
 
 function SparklineView({ node }: { node: SparklineNode }) {
   const tone = toneOf(node.tone);
+  const tooltip = tooltipOf(node);
   const numeric = node.values.filter((value): value is number => value !== null);
   const lo = node.min ?? (numeric.length > 0 ? Math.min(...numeric) : 0);
   const hi = node.max ?? (numeric.length > 0 ? Math.max(...numeric) : 1);
   const latest = node.latest ?? "--";
   return (
-    <div className="min-w-0">
+    <div className="min-w-0" title={tooltip}>
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{node.label}</span>
         <span className={cn("text-xs font-semibold tabular-nums", toneText[tone])}>{latest}</span>
@@ -452,7 +484,7 @@ function SparklineView({ node }: { node: SparklineNode }) {
           preserveAspectRatio="none"
           className="mt-1 h-20 w-full"
           role="img"
-          aria-label={`${node.label}: ${latest}`}
+          aria-label={tooltip !== undefined ? `${node.label}: ${latest} · ${tooltip}` : `${node.label}: ${latest}`}
         >
           <AreaLines
             values={node.values}
@@ -543,23 +575,61 @@ interface RenderContext {
   counter: RenderCounter;
 }
 
-function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?: UiNode["kind"]): ReactNode {
+/**
+ * Stable sibling key from the node's content path: parent path, index, kind
+ * and a cheap identity hint (title/label). The index suffix keeps keys
+ * unique when siblings share a hint; the hint makes a reordered sibling
+ * (services cards sort by monitor state in the builder) reconcile by
+ * content instead of by position alone. Plain index keys were the fallback
+ * before; the parent path alone would not change sibling reconciliation,
+ * since siblings share the prefix either way.
+ */
+function childKey(parentPath: string, child: UiNode, index: number): string {
+  let hint = "";
+  if (child.kind === "card" || child.kind === "rows") hint = child.title ?? "";
+  else if (
+    child.kind === "metric" ||
+    child.kind === "sparkline" ||
+    child.kind === "gauge" ||
+    child.kind === "heatmap" ||
+    child.kind === "strip" ||
+    child.kind === "button"
+  ) {
+    hint = child.label;
+  } else if (child.kind === "chart") hint = child.series[0]?.name ?? "";
+  else if (child.kind === "text") hint = child.body.slice(0, 24);
+  return `${parentPath}/${index}:${child.kind}:${hint}`;
+}
+
+function renderNode(
+  node: UiNode,
+  depth: number,
+  ctx: RenderContext,
+  parentKind?: UiNode["kind"],
+  path = "",
+): ReactNode {
   ctx.counter.count += 1;
   if (ctx.counter.count > SPEC_MAX_NODES || depth > SPEC_MAX_DEPTH) return <Placeholder key="budget" />;
 
   switch (node.kind) {
     case "card": {
       const inner = (
-        <Card className="p-4">
+        <Card className="w-full p-4">
           {node.title !== undefined ? <h2 className="mb-3 text-sm font-medium">{node.title}</h2> : null}
           <div className="flex flex-col gap-3">
             {node.children.map((child, index) => (
-              <div key={index} className="min-w-0">{renderNode(child, depth + 1, ctx, "card")}</div>
+              <div key={childKey(path, child, index)} className="min-w-0">
+                {renderNode(child, depth + 1, ctx, "card", `${path}/${index}`)}
+              </div>
             ))}
           </div>
         </Card>
       );
-      return ctx.bare ? (
+      // Page inset is owned by the root container (stack/row), never by the
+      // card: a card inside a row or stack that also adds px-4/pt-3 per card
+      // doubles the inter-card gap (16px + row gap + 16px) and shrinks the
+      // card inside its flex item. Only a root card insets itself.
+      return ctx.bare || parentKind !== undefined ? (
         inner
       ) : (
         <div className="px-4 pt-3 md:px-5">{inner}</div>
@@ -571,14 +641,14 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
       // phone widths and two per row on desktop panels; items-start stops
       // shorter cards stretching to their sibling's height with dead space.
       const allCards = node.children.length > 0 && node.children.every((child) => child.kind === "card");
-      return (
+      const flex = (
         <div
           className={cn("flex flex-wrap gap-2", allCards ? "items-start" : "items-center")}
           role={node.children.some((c) => c.kind === "button") ? "group" : undefined}
         >
           {node.children.map((child, index) => (
             <div
-              key={index}
+              key={childKey(path, child, index)}
               className={
                 child.kind === "card"
                   ? "min-w-0 flex-1 basis-[260px]"
@@ -587,22 +657,55 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
                     : "shrink-0"
               }
             >
-              {renderNode(child, depth + 1, ctx, "row")}
+              {renderNode(child, depth + 1, ctx, "row", `${path}/${index}`)}
+            </div>
+          ))}
+        </div>
+      );
+      // A root row owns the page inset; a row inside a stack or card inherits
+      // the container inset. Card children never add their own (see card).
+      return !ctx.bare && parentKind === undefined ? <div className="px-4 pt-3 md:px-5">{flex}</div> : flex;
+    }
+    case "stack": {
+      // One vertical rhythm for stacked card surfaces (gap-3); compact
+      // stacks (sparkline + note) keep the tight gap-1.5. A root stack in
+      // non-bare mode owns the page inset (px-4/pt-3) and children no longer
+      // add wrapper padding on top of the gap; bare stacks leave the inset
+      // to the host (services panel), per the bare contract.
+      const hasCardSurface = node.children.some((child) => child.kind === "card" || child.kind === "rows");
+      const pagePadded = !ctx.bare && parentKind === undefined;
+      return (
+        <div
+          className={cn(
+            "flex flex-col",
+            hasCardSurface ? "gap-3" : parentKind === undefined ? undefined : "gap-1.5",
+            pagePadded ? "px-4 pt-3 md:px-5" : undefined,
+          )}
+        >
+          {node.children.map((child, index) => (
+            <div key={childKey(path, child, index)} className="min-w-0">
+              {renderNode(child, depth + 1, ctx, "stack", `${path}/${index}`)}
             </div>
           ))}
         </div>
       );
     }
-    case "stack":
-      return (
-        <div className={parentKind === undefined ? "flex flex-col" : "flex flex-col gap-1.5"}>
-          {node.children.map((child, index) => (
-            <div key={index} className="min-w-0">{renderNode(child, depth + 1, ctx, "stack")}</div>
-          ))}
-        </div>
+    case "metric": {
+      const tooltip = tooltipOf(node);
+      const tile = (
+        <StatTile label={node.label} value={node.value} hint={node.note} tone={toneOf(node.tone)} />
       );
-    case "metric":
-      return <StatTile label={node.label} value={node.value} hint={node.note} tone={toneOf(node.tone)} />;
+      // StatTile has no title/aria surface of its own, so the tooltip rides
+      // on a wrapper that only exists when the tooltip is present; absent
+      // tooltip renders the tile exactly as before.
+      return tooltip !== undefined ? (
+        <div className="min-w-0" title={tooltip} aria-label={`${node.label}: ${node.value} · ${tooltip}`}>
+          {tile}
+        </div>
+      ) : (
+        tile
+      );
+    }
     case "pill": {
       const tone = toneOf(node.tone);
       return (
@@ -622,7 +725,10 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
       return (
         <p
           className={cn(
-            parentKind === undefined || parentKind === "stack" ? "px-4 md:px-5" : undefined,
+            // Only a root text insets itself; inside a stack/card/row the
+            // container owns the horizontal inset (a root stack now pads
+            // itself, so text in it must not pad a second time).
+            parentKind === undefined ? "px-4 md:px-5" : undefined,
             node.size === "base" ? "text-sm" : "text-xs",
             toneText[tone],
           )}
@@ -700,7 +806,7 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
       return <HeatmapView node={node} />;
     case "rows": {
       const inner = (
-        <Card className="p-4">
+        <Card className="w-full p-4">
           {node.title !== undefined || node.hint !== undefined ? (
             <div className="flex items-baseline justify-between gap-3">
               {node.title !== undefined ? <h2 className="text-sm font-medium">{node.title}</h2> : <span />}
@@ -736,7 +842,9 @@ function renderNode(node: UiNode, depth: number, ctx: RenderContext, parentKind?
           )}
         </Card>
       );
-      return ctx.bare ? inner : <div className="px-4 pt-3 md:px-5">{inner}</div>;
+      // Same inset ownership as card: only a root rows surface insets itself;
+      // inside a stack/card/row the container provides it.
+      return ctx.bare || parentKind !== undefined ? inner : <div className="px-4 pt-3 md:px-5">{inner}</div>;
     }
     case "button": {
       const variant = node.variant ?? "default";
