@@ -1,11 +1,11 @@
 ---
-name: ballast
-description: "Diagnose and relieve physical memory pressure on this machine. Use when a build or test run is killed, a command hangs or crawls, the machine starts paging, the user asks what is eating their RAM, or Ballast escalates memory pressure to you."
+name: observe
+description: "Diagnose and relieve physical memory pressure on this machine. Use when a build or test run is killed, a command hangs or crawls, the machine starts paging, the user asks what is eating their RAM, or Observe escalates memory pressure to you."
 ---
 
 # Memory pressure
 
-Ballast reads physical memory and attributes it to process trees and BB
+Observe reads physical memory and attributes it to process trees and BB
 threads. Use its tools instead of `top`, `vm_stat`, `ps` or `memory_pressure`.
 
 ## Read the numbers first
@@ -63,10 +63,10 @@ believe something outside it must be stopped, say so and let the user decide.
 ## Commands
 
 ```sh
-bb ballast status              # pressure and the signals behind it
-bb ballast top --limit 20      # largest consumers, by tree and by thread
-bb ballast plan                # candidates with ids
-bb ballast relieve --safe      # dry run; add --yes to apply
-bb ballast log                 # what the guard has done
-bb ballast restore             # undo a concurrency throttle
+bb observe status              # pressure and the signals behind it
+bb observe top --limit 20      # largest consumers, by tree and by thread
+bb observe plan                # candidates with ids
+bb observe relieve --safe      # dry run; add --yes to apply
+bb observe log                 # what the guard has done
+bb observe restore             # undo a concurrency throttle
 ```

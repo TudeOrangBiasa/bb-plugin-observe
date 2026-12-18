@@ -547,7 +547,7 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "rail-feed", component: RailFeed });
   app.slots.navPanel({
     id: "ballast",
-    title: "Ballast",
+    title: "Observe",
     icon: RAIL_ICON,
     path: "ballast",
     component: BallastPage,

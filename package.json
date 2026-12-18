@@ -1,7 +1,7 @@
 {
-  "name": "bb-plugin-ballast",
-  "version": "0.1.4",
-  "description": "Physical memory pressure, attributed to process trees and BB threads, with a graded intervention ladder.",
+  "name": "bb-plugin-observe",
+  "version": "0.2.0",
+  "description": "Machine observability for BB: memory pressure, CPU/GPU/disk/network telemetry, service monitors and a graded relief ladder.",
   "license": "MIT",
   "author": "Braedon Saunders",
   "type": "module",
@@ -11,7 +11,9 @@
     "memory",
     "ram",
     "pressure",
-    "dashboard"
+    "dashboard",
+    "observe",
+    "observability"
   ],
   "scripts": {
     "test": "node --experimental-strip-types --import ./test/loader.mjs --test test/*.test.mjs",
@@ -35,8 +37,8 @@
     "bbPluginSdk": ">=0.6.37"
   },
   "bb": {
-    "name": "Ballast",
-    "description": "See where your RAM went, and shed load before the machine starts paging.",
+    "name": "Observe",
+    "description": "See where your machine resources went: live metrics, service monitors, and relief before it starts paging.",
     "branding": {
       "icon": "./assets/icon.svg"
     },
