@@ -1143,6 +1143,7 @@ export class Store {
         strip90: strip90.points,
         lastLatencyMs: monitor.lastLatencyMs,
         lastCheckedAtMs: lastChecked?.atMs ?? null,
+        lastError: lastChecked?.error ?? null,
       };
     });
   }

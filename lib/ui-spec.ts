@@ -29,7 +29,9 @@ export type UiAction =
   | { type: "refresh" }
   | { type: "monitor-toggle"; monitorId: number; enabled: boolean }
   | { type: "monitor-edit"; monitorId: number }
-  | { type: "plan-refresh" };
+  | { type: "plan-refresh" }
+  /** Hand the topic to an agent via the existing escalate RPC (note=topic). */
+  | { type: "diagnose"; topic: string };
 
 /** Phase 5 chart threshold line: a horizontal rule at `value` in series units. */
 export interface ChartThreshold {
@@ -42,7 +44,7 @@ export type UiNode =
   | { kind: "card"; title?: string; children: UiNode[] }
   | { kind: "row"; children: UiNode[] }
   | { kind: "stack"; children: UiNode[] }
-  | { kind: "metric"; label: string; value: string; note?: string; tone?: SpecTone }
+  | { kind: "metric"; label: string; value: string; note?: string; tone?: SpecTone; tooltip?: string }
   | { kind: "pill"; text: string; tone?: SpecTone }
   | { kind: "text"; body: string; tone?: SpecTone; size?: "sm" | "base" }
   | { kind: "divider" }
@@ -62,6 +64,7 @@ export type UiNode =
       thresholds?: ChartThreshold[];
       /** Phase 5 additive: evenly spaced time labels under the plot. */
       axisLabels?: boolean;
+      tooltip?: string;
     }
   | {
       kind: "sparkline";
@@ -77,6 +80,7 @@ export type UiNode =
       gradient?: boolean;
       /** Phase 6 additive: false renders a pure line (no area fill). */
       filled?: boolean;
+      tooltip?: string;
     }
   | { kind: "gauge"; label: string; valuePercent: number; note?: string }
   | { kind: "segmented"; segments: Array<{ label: string; percent: number; tone?: SpecTone }> }
@@ -105,6 +109,7 @@ export type UiNode =
 const shortText = z.string().max(200);
 const bodyText = z.string().max(1000);
 const noteText = z.string().max(300);
+const tooltipText = z.string().max(200);
 
 export const uiActionSchema: z.ZodType<UiAction> = z.discriminatedUnion("type", [
   z.object({ type: z.literal("range"), rangeMs: z.number().int().min(60_000).max(2_592_000_000) }).strict(),
@@ -124,6 +129,7 @@ export const uiActionSchema: z.ZodType<UiAction> = z.discriminatedUnion("type", 
     .strict(),
   z.object({ type: z.literal("monitor-edit"), monitorId: z.number().int().positive() }).strict(),
   z.object({ type: z.literal("plan-refresh") }).strict(),
+  z.object({ type: z.literal("diagnose"), topic: z.string().min(1).max(80) }).strict(),
 ]) as unknown as z.ZodType<UiAction>;
 
 const childrenSchema = (): z.ZodType<UiNode[]> =>
@@ -141,6 +147,7 @@ const metricNodeSchema = z
     value: z.string().max(100),
     note: noteText.optional(),
     tone: specToneSchema.optional(),
+    tooltip: tooltipText.optional(),
   })
   .strict();
 const pillNodeSchema = z
@@ -194,6 +201,7 @@ const chartNodeSchema = z
       .max(3)
       .optional(),
     axisLabels: z.boolean().optional(),
+    tooltip: tooltipText.optional(),
   })
   .strict()
   .refine(
@@ -215,6 +223,7 @@ const sparklineNodeSchema = z
     gradient: z.boolean().optional(),
     // Phase 6 additive: false renders a pure line (no area fill).
     filled: z.boolean().optional(),
+    tooltip: tooltipText.optional(),
   })
   .strict();
 

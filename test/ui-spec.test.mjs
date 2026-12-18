@@ -14,14 +14,16 @@ import {
 } from "../lib/ui-spec.ts";
 import {
   HEADROOM_HISTOGRAM_BINS,
+  HERO_TOOLTIPS,
   HISTORY_DEFAULT_RANGE_MS,
   buildActivitySpec,
+  buildHeroSpec,
   buildOverviewSpec,
   buildServicesSpec,
   buildThreadsSpec,
   calendarizeStrip90,
 } from "../lib/ui-builder.ts";
-import { formatBytes, formatPercent } from "../lib/format.ts";
+import { formatBytes, formatPercent, formatRate } from "../lib/format.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -370,9 +372,8 @@ test("builder services: pill, metrics, strips and whitelisted buttons per monito
   const view = monitorFixture();
   const spec = buildServicesSpec({ monitors: [view], nowMs: NOW });
   assert.equal(spec.kind, "stack");
-  const [card] = spec.children;
+  const card = spec.children.find((node) => node.title === "Homelab health");
   assert.equal(card.kind, "card");
-  assert.equal(card.title, "Homelab health");
 
   const pills = collect(card, "pill");
   assert.equal(pills[0].text, "Down · 3 failures");
@@ -426,7 +427,7 @@ test("every builder output parses, fits depth, and only emits whitelisted button
     buildServicesSpec({ monitors: [monitorFixture()], nowMs: NOW }),
     buildServicesSpec({ monitors: [], nowMs: NOW }),
   ];
-  const whitelist = new Set(["range", "tab", "refresh", "monitor-toggle", "monitor-edit", "plan-refresh"]);
+  const whitelist = new Set(["range", "tab", "refresh", "monitor-toggle", "monitor-edit", "plan-refresh", "diagnose"]);
   for (const spec of outputs) {
     assert.equal(uiNodeSchema.safeParse(spec).success, true, JSON.stringify(spec).slice(0, 200));
     assert.equal(validateSpecDepth(spec), true);
@@ -469,6 +470,24 @@ test("builder overview: temp tones use cold/warm/critical scale, CPU sparkline i
   assert.equal(cpuSpark.filled, false);
   const pairedRows = collect(spec, "row").filter((row) => row.children.length === 2 && row.children.every((child) => child.kind === "card"));
   assert.ok(pairedRows.length >= 1, "expected at least one two-card row for desktop pairing");
+});
+
+test("builder services: Last status metric carries code, down duration and probe error", () => {
+  const view = monitorFixture({ lastError: "connect ECONNREFUSED 127.0.0.1:9" });
+  const spec = buildServicesSpec({ monitors: [view], nowMs: NOW });
+  const metric = collect(spec, "metric").find((node) => node.label === "Last status");
+  assert.ok(metric !== undefined);
+  assert.equal(metric.value, "500");
+  assert.match(metric.note ?? "", /down /);
+  assert.equal(metric.tone, "critical");
+});
+
+test("builder consumers: deleted exe reason appears in the sub line", () => {
+  const spec = buildOverviewSpec(
+    overviewInput({ consumers: [consumerFixture({ deletedExe: true, threadTitle: null })] }),
+  );
+  const rows = collect(spec, "rows").flatMap((node) => node.rows);
+  assert.ok(rows.some((row) => (row.sub ?? "").includes("deleted exe")), JSON.stringify(rows.map((r) => r.sub)));
 });
 
 test("builder overview: over-long consumer labels are trimmed to the spec cap", () => {
@@ -549,7 +568,7 @@ test("builder services: heatmap node after the 90d strip encodes the calendarize
     heatmaps[0].ariaLabel,
     "Homelab health: last 90 days, 4 ok days, 3 failed days, 2 days without a probe",
   );
-  const [card] = spec.children;
+  const card = spec.children.find((node) => node.title === "Homelab health");
   const kinds = card.children.map((node) => node.kind);
   assert.deepEqual(kinds.slice(0, 4), ["row", "strip", "strip", "heatmap"]);
   assert.equal(uiNodeSchema.safeParse(spec).success, true);
@@ -635,4 +654,242 @@ test("builder overview 1h: sparse nulls keep 1:1 sparkline lengths and an aligne
   const area = collect(spec, "chart").find((chart) => chart.chartKind === "area");
   assert.deepEqual(area.series[0].values, [300, 400, 500, 600]);
   assert.equal(area.labels.length, area.series[0].values.length);
+});
+
+/* ---------------- hero spec (spec-driven PressureBand) ---------------- */
+
+function heroMetrics(pressure) {
+  const spec = buildHeroSpec(pressure);
+  assert.equal(spec.kind, "stack");
+  const [tilesRow] = spec.children;
+  assert.equal(tilesRow.kind, "row");
+  return { spec, metrics: Object.fromEntries(tilesRow.children.map((node) => [node.label, node])) };
+}
+
+test("builder hero: tiles carry pressure values, notes, tones and one-sentence tooltips", () => {
+  const pressure = pressureFixture({
+    signals: [{ level: "warn", detail: "Swap is growing" }],
+    sample: {
+      swapInRate: 5,
+      wiredBytes: 100,
+      cachedFileBytes: 200,
+      temp: { cpuCelsius: 30, gpuCelsius: 90, source: "k10temp Tctl", vcnBusyPercent: 12, gpuBusyPercent: null },
+    },
+  });
+  const { spec, metrics } = heroMetrics(pressure);
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+  assert.equal(metrics.Headroom.value, formatBytes(400));
+  assert.equal(metrics.Headroom.note, "before it pages");
+  assert.equal(metrics.Headroom.tone, "warn"); // levelTone("warn")
+  assert.equal(metrics.Compressed.value, formatBytes(100));
+  assert.equal(metrics.Compressed.note, "2.0x squeeze");
+  assert.equal(metrics.Swap.value, formatBytes(50));
+  assert.equal(metrics.Swap.note, `of ${formatBytes(0)}`);
+  assert.equal(metrics["Paging in"].value, formatRate(5));
+  assert.equal(metrics["Paging in"].tone, "warn");
+  assert.equal(metrics["Paging in"].note, "reading memory off disk");
+  assert.equal(metrics["CPU temp"].value, "30.0°C");
+  assert.equal(metrics["CPU temp"].tone, "cold");
+  assert.equal(metrics["CPU temp"].note, "k10temp Tctl");
+  assert.equal(metrics["GPU temp"].value, "90.0°C");
+  assert.equal(metrics["GPU temp"].tone, "critical");
+  assert.equal(metrics["GPU temp"].note, "VCN 12%");
+  for (const [label, key] of [
+    ["Headroom", "headroom"],
+    ["Compressed", "compressed"],
+    ["Swap", "swap"],
+    ["Paging in", "pagingIn"],
+    ["CPU temp", "cpuTemp"],
+    ["GPU temp", "gpuTemp"],
+  ]) {
+    assert.equal(metrics[label].tooltip, HERO_TOOLTIPS[key], label);
+    assert.ok(metrics[label].tooltip.length <= 200, label);
+    // One plain sentence happens to carry no sentence-internal period here.
+    assert.equal(metrics[label].tooltip.endsWith("."), true, label);
+  }
+});
+
+test("builder hero: thermal tones follow cold/warm/critical, idle paging is neutral, no sensors means no temp tiles", () => {
+  const warm = heroMetrics(
+    pressureFixture({ sample: { temp: { cpuCelsius: 55, gpuCelsius: 55, source: null } } }),
+  ).metrics;
+  assert.equal(warm["CPU temp"].tone, "warm");
+  assert.equal(warm["GPU temp"].tone, "warm");
+  assert.equal(warm["Paging in"].value, "—");
+  assert.equal(warm["Paging in"].tone, "neutral");
+  assert.equal(warm["Paging in"].note, "not paging");
+
+  const noTemp = heroMetrics(pressureFixture()).metrics; // fixture temp is all-null
+  assert.equal(noTemp["CPU temp"], undefined);
+  assert.equal(noTemp["GPU temp"], undefined);
+  assert.deepEqual(Object.keys(noTemp), ["Headroom", "Compressed", "Swap", "Paging in"]);
+});
+
+test("builder hero: segmented composition mirrors the sample split and signal texts fall back to the reason", () => {
+  const withSignals = buildHeroSpec(
+    pressureFixture({
+      signals: [
+        { level: "critical", detail: "Headroom nearly gone" },
+        { level: "warn", detail: "Swap is growing" },
+      ],
+      sample: { wiredBytes: 100, cachedFileBytes: 200 },
+    }),
+  );
+  const [segmented] = collect(withSignals, "segmented");
+  assert.deepEqual(
+    segmented.segments.map((segment) => segment.label),
+    ["App memory", "Wired", "Compressed", "Cached files"],
+  );
+  assert.deepEqual(
+    segmented.segments.map((segment) => segment.percent),
+    [50, 10, 10, 20],
+  );
+  const texts = collect(withSignals, "text").map((node) => [node.body, node.tone]);
+  assert.deepEqual(texts, [
+    ["Headroom nearly gone", "critical"],
+    ["Swap is growing", "warn"],
+  ]);
+
+  const quiet = buildHeroSpec(pressureFixture());
+  assert.deepEqual(collect(quiet, "text").map((node) => [node.body, node.tone]), [["fixture", "neutral"]]);
+});
+
+/* ---------------- tooltip schema bounds ---------------- */
+
+test("ui-spec: tooltip is accepted on metric, sparkline and chart nodes and bounded at 200 chars", () => {
+  const tip = "x".repeat(200);
+  assert.equal(uiNodeSchema.safeParse({ kind: "metric", label: "A", value: "1", tooltip: tip }).success, true);
+  assert.equal(
+    uiNodeSchema.safeParse({ kind: "metric", label: "A", value: "1", tooltip: "x".repeat(201) }).success,
+    false,
+  );
+  assert.equal(
+    uiNodeSchema.safeParse({ kind: "sparkline", label: "CPU", values: [1, 2], tooltip: "warm CPU" }).success,
+    true,
+  );
+  assert.equal(
+    uiNodeSchema.safeParse({
+      kind: "chart",
+      chartKind: "area",
+      labels: ["a"],
+      series: [{ name: "H", values: [1] }],
+      tooltip: "headroom over time",
+    }).success,
+    true,
+  );
+  assert.equal(
+    uiNodeSchema.safeParse({
+      kind: "chart",
+      chartKind: "area",
+      labels: ["a"],
+      series: [{ name: "H", values: [1] }],
+      tooltip: "x".repeat(201),
+    }).success,
+    false,
+  );
+});
+
+/* ---------------- diagnose action ---------------- */
+
+test("ui-spec: diagnose action validates with a bounded topic and unknown actions stay rejected", () => {
+  assert.equal(uiActionSchema.safeParse({ type: "diagnose", topic: "swap growing" }).success, true);
+  assert.equal(uiActionSchema.safeParse({ type: "diagnose", topic: "x".repeat(80) }).success, true);
+  assert.equal(uiActionSchema.safeParse({ type: "diagnose", topic: "x".repeat(81) }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "diagnose", topic: "" }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "diagnose" }).success, false);
+  assert.equal(uiActionSchema.safeParse({ type: "nuke", topic: "x" }).success, false);
+  assert.equal(
+    uiNodeSchema.safeParse({
+      kind: "button",
+      label: "Diagnose",
+      action: { type: "diagnose", topic: "Homelab health" },
+    }).success,
+    true,
+  );
+});
+
+/* ---------------- overview Diagnostics card ---------------- */
+
+const quietConsumer = () => consumerFixture({ id: "q1", label: "quiet worker", bytes: 10, ageSeconds: 60 });
+
+test("builder overview: healthy fixture has no Diagnostics card", () => {
+  const spec = buildOverviewSpec(overviewInput({ consumers: [quietConsumer()] }));
+  assert.equal(collect(spec, "card").some((node) => node.title === "Diagnostics"), false);
+  assert.equal(collect(spec, "button").filter((node) => node.action.type === "diagnose").length, 0);
+});
+
+test("builder overview: signals produce a Diagnostics card before Needs attention with a diagnose button", () => {
+  const spec = buildOverviewSpec(
+    overviewInput({
+      pressure: pressureFixture({ signals: [{ level: "critical", detail: "Headroom is nearly gone" }] }),
+      consumers: [consumerFixture({ id: "h1", label: "hot worker", instantCpuPercent: 80, bytes: 100 })],
+    }),
+  );
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+  const titles = spec.children.map((node) => node.title);
+  const diagnosticsAt = titles.indexOf("Diagnostics");
+  assert.ok(diagnosticsAt >= 0, `expected Diagnostics in ${titles}`);
+  assert.ok(diagnosticsAt < titles.indexOf("Needs attention"), `order in ${titles}`);
+  const card = collect(spec, "card").find((node) => node.title === "Diagnostics");
+  const texts = collect(card, "text").map((node) => node.body);
+  assert.ok(texts.includes("Headroom is nearly gone"), texts.join(" | "));
+  assert.ok(texts.some((body) => body.includes("Recommended next step")), texts.join(" | "));
+  const buttons = collect(card, "button").filter((node) => node.action.type === "diagnose");
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].action.topic, "Headroom is nearly gone");
+});
+
+test("builder overview: attention-only fixture topics the first attention consumer, bounded at 80 chars", () => {
+  const longLabel = "hot " + "x".repeat(120);
+  const spec = buildOverviewSpec(
+    overviewInput({ consumers: [consumerFixture({ id: "a1", label: longLabel, instantCpuPercent: 80, bytes: 100 })] }),
+  );
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+  const card = collect(spec, "card").find((node) => node.title === "Diagnostics");
+  assert.ok(card !== undefined, "expected a Diagnostics card for an attention consumer");
+  const [button] = collect(card, "button").filter((node) => node.action.type === "diagnose");
+  assert.ok(button.action.topic.startsWith("Needs attention: hot "));
+  assert.ok(button.action.topic.length <= 80, `topic length ${button.action.topic.length}`);
+});
+
+/* ---------------- services diagnostics affordance ---------------- */
+
+test("builder services: a down monitor prepends a Needs attention card with a diagnose button", () => {
+  const spec = buildServicesSpec({ monitors: [monitorFixture()], nowMs: NOW });
+  assert.equal(uiNodeSchema.safeParse(spec).success, true);
+  const [first] = spec.children;
+  assert.equal(first.kind, "card");
+  assert.equal(first.title, "Needs attention");
+  const texts = collect(first, "text").map((node) => node.body);
+  assert.ok(
+    texts.some((body) => body.includes("Homelab health") && body.includes("Down") && body.includes("3 failures")),
+    texts.join(" | "),
+  );
+  assert.ok(texts.some((body) => body.includes("down for")), texts.join(" | "));
+  const buttons = collect(first, "button").filter((node) => node.action.type === "diagnose");
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].action.topic, "Homelab health");
+});
+
+test("builder services: up monitors get no Needs attention card and no diagnose button; mixed lists only diagnose the down ones", () => {
+  const down = monitorFixture();
+  const upView = monitorFixture({
+    state: "up",
+    monitor: { ...monitorFixture().monitor, id: 9, name: "Quiet service", consecutiveFailures: 0, downSinceMs: null, lastOk: true },
+  });
+
+  const onlyUp = buildServicesSpec({ monitors: [upView], nowMs: NOW });
+  assert.equal(collect(onlyUp, "card").some((node) => node.title === "Needs attention"), false);
+  assert.equal(collect(onlyUp, "button").filter((node) => node.action.type === "diagnose").length, 0);
+
+  const mixed = buildServicesSpec({ monitors: [upView, down], nowMs: NOW });
+  const [first] = mixed.children;
+  assert.equal(first.title, "Needs attention");
+  const diagnoseButtons = collect(mixed, "button").filter((node) => node.action.type === "diagnose");
+  assert.deepEqual(
+    diagnoseButtons.map((node) => node.action.topic),
+    ["Homelab health"],
+  );
+  const texts = collect(first, "text").map((node) => node.body);
+  assert.ok(texts.every((body) => !body.includes("Quiet service")), texts.join(" | "));
 });

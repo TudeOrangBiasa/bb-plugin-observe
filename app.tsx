@@ -10,16 +10,16 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { PressureBand, StatTile } from "@/components/meter";
+import { LevelPill, StatTile } from "@/components/meter";
 import { EmptyState } from "@/components/consumers";
 import { GenuiRenderer } from "@/components/genui-renderer";
-import { HISTORY_DEFAULT_RANGE_MS } from "@/lib/ui-builder";
+import { HISTORY_DEFAULT_RANGE_MS, buildHeroSpec } from "@/lib/ui-builder";
 import type { UiAction, UiNode } from "@/lib/ui-spec";
 import { ReliefPanel } from "@/components/relief-panel";
 import { ServicesPanel } from "@/components/services-panel";
 import { SettingsPanel } from "@/components/settings-panel";
 import { publishRailReading, railIcon } from "@/components/rail-icon";
-import { formatBytes, formatPercent } from "@/lib/format";
+import { formatBytes, formatPercent, formatRate } from "@/lib/format";
 import { levelIcon, levelTone, toneFill, toneText, toneTrack } from "@/lib/ui";
 import type { MachineRef, Overview, Plan, Pressure, ReliefResult } from "@/lib/contract";
 import type { rpcContract } from "./server";
@@ -200,6 +200,97 @@ function GuardBanner({
   );
 }
 
+/**
+ * The pinned pressure hero. The shell stays handwritten (big used figure,
+ * LevelPill, mobile Details collapse/toggle and compact strip) so the
+ * collapse DOM/classes are exactly the previous fix; the tiles, composition
+ * bar, and signals/reason line inside it are spec-driven via buildHeroSpec.
+ * This component lives here, not in meter.tsx, because meter exports the
+ * StatTile primitive the renderer imports: importing the renderer into
+ * meter would cycle.
+ */
+function HeroBand({
+  pressure,
+  onAction,
+}: {
+  pressure: Pressure;
+  onAction: (action: UiAction) => void;
+}) {
+  const { sample } = pressure;
+  const tone = levelTone(pressure.level);
+  const used = sample.totalBytes > 0 ? sample.usedBytes / sample.totalBytes : 0;
+  const cpu = sample.cpu;
+  const cpuText =
+    cpu?.usedPercent !== null && cpu?.usedPercent !== undefined
+      ? `CPU ${cpu.usedPercent.toFixed(1)}%${cpu.load1 !== null && cpu.load1 !== undefined ? ` · load ${cpu.load1.toFixed(2)}` : ""}`
+      : "CPU --";
+  // Mobile collapse: on small screens the pinned hero otherwise eats over
+  // half the viewport and the scrollable content below the tabs is a sliver.
+  // Details start closed below sm and always visible from sm up (CSS);
+  // the compact strip under the header keeps headroom visible while closed.
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const heroSpec = buildHeroSpec(pressure);
+  const heroChildren = heroSpec.kind === "stack" ? heroSpec.children : [];
+  const tilesSpec = heroChildren[0];
+  const detailsSpec: UiNode = { kind: "stack", children: heroChildren.slice(1) };
+
+  return (
+    <div className="shrink-0 px-4 pt-3 md:px-5">
+      <Card className="p-4">
+        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <span className={cn("text-4xl font-semibold tabular-nums leading-none", toneText[tone])}>
+              {formatPercent(used, 1)}
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium">in use</span>
+                <LevelPill pressure={pressure} />
+              </div>
+              <div className="text-xs leading-snug text-muted-foreground">
+                {formatBytes(sample.totalBytes)} physical memory · {cpuText}
+              </div>
+            </div>
+          </div>
+
+          <div
+            className={cn(
+              "mt-3 grid w-full grid-cols-2 gap-x-6 gap-y-3 sm:mt-0 sm:w-auto sm:flex-none sm:grid-cols-3 lg:grid-cols-6",
+              !detailsOpen && "hidden sm:grid",
+            )}
+          >
+            {tilesSpec !== undefined ? <GenuiRenderer spec={tilesSpec} bare onAction={onAction} /> : null}
+          </div>
+        </div>
+
+        <div className="mt-3 flex items-center justify-between gap-3 sm:hidden">
+          <div className="min-w-0 text-xs leading-snug text-muted-foreground">
+            <span className={cn("font-semibold tabular-nums", toneText[tone])}>{formatBytes(sample.headroomBytes)}</span>{" "}
+            headroom
+            {sample.swapInRate > 0 ? (
+              <span className="font-medium text-red-500"> · paging in {formatRate(sample.swapInRate)}</span>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={() => setDetailsOpen((open) => !open)}
+            aria-expanded={detailsOpen}
+            aria-controls="ballast-hero-details"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <Icon name={detailsOpen ? "Minus" : "Plus"} className="size-3.5" />
+            {detailsOpen ? "Hide details" : "Details"}
+          </button>
+        </div>
+
+        <div id="ballast-hero-details" className={detailsOpen ? undefined : "hidden sm:block"}>
+          <GenuiRenderer spec={detailsSpec} bare onAction={onAction} />
+        </div>
+      </Card>
+    </div>
+  );
+}
+
 function BallastPage() {
   const rpc = useRpc<typeof rpcContract>();
   const [machines, setMachines] = useState<MachineRef[]>([
@@ -222,6 +313,7 @@ function BallastPage() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [result, setResult] = useState<ReliefResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const [escalating, setEscalating] = useState(false);
   const isRemote =
     selectedMachineId !== "local" ||
     (data !== null && data.machine !== undefined && data.machine !== "local");
@@ -272,6 +364,22 @@ function BallastPage() {
     [rpc, reload, refreshPlan, isRemote],
   );
 
+  // Diagnose buttons hand a short topic to an agent through the existing
+  // escalate RPC (its input schema carries an optional `note`). No new RPC:
+  // this is the same call PanelHeaderActions already makes, with the topic
+  // as the note. Busy state disables diagnose buttons while in flight.
+  const diagnose = useCallback(
+    (topic: string) => {
+      if (escalating) return;
+      setEscalating(true);
+      rpc.call("escalate", { note: topic }).then(
+        () => setEscalating(false),
+        () => setEscalating(false),
+      );
+    },
+    [rpc, escalating],
+  );
+
   // Spec buttons only ever carry whitelisted actions. Range/tab/refresh and
   // plan-refresh are owned here; monitor actions are owned by ServicesPanel
   // (its spec never renders at page level), so they are ignored here.
@@ -291,12 +399,15 @@ function BallastPage() {
         case "plan-refresh":
           refreshPlan();
           break;
+        case "diagnose":
+          diagnose(action.topic);
+          break;
         case "monitor-toggle":
         case "monitor-edit":
           break;
       }
     },
-    [reload, reloadSpec, refreshPlan],
+    [reload, reloadSpec, refreshPlan, diagnose],
   );
 
   if (error !== null) {
@@ -344,7 +455,7 @@ function BallastPage() {
           {data.samplingSource !== undefined ? ` · ${data.samplingSource}` : ""}
         </span>
       </div>
-      <PressureBand pressure={pressure} />
+      <HeroBand pressure={pressure} onAction={handleSpecAction} />
       <GuardBanner overview={data} onOpenSettings={() => setTab("settings")} />
 
       <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-3 py-1.5">
@@ -381,8 +492,9 @@ function BallastPage() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {/* Overview / Threads / Activity render from the server-built UI spec.
-            PressureBand above stays the handwritten pinned safety header;
-            the spec renders everything that scrolls under it. */}
+            HeroBand above is the pinned safety header: handwritten shell
+            (headline, collapse) around spec-driven tiles/composition/signals;
+            the page spec renders everything that scrolls under it. */}
         {specTab !== null ? (
           spec === null ? (
             <div className="px-4 pt-3 text-sm text-destructive md:px-5">
@@ -390,7 +502,11 @@ function BallastPage() {
             </div>
           ) : (
             <div className="pb-4">
-              <GenuiRenderer spec={spec} onAction={handleSpecAction} />
+              <GenuiRenderer
+                spec={spec}
+                onAction={handleSpecAction}
+                disabledForAction={(action) => action.type === "diagnose" && escalating}
+              />
             </div>
           )
         ) : null}

@@ -51,6 +51,28 @@ function filterMonitorButtons(node: UiNode, remove: (action: UiAction) => boolea
   return node;
 }
 
+/**
+ * The monitor a spec card belongs to, read from its toggle/edit button
+ * actions. Matching by monitorId (not by position or title) keeps cards
+ * aligned when the builder orders by state or prepends diagnostic cards.
+ */
+function specCardMonitorId(node: UiNode): number | null {
+  if (node.kind === "card" || node.kind === "row" || node.kind === "stack") {
+    for (const child of node.children) {
+      const found = specCardMonitorId(child);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (
+    node.kind === "button" &&
+    (node.action.type === "monitor-toggle" || node.action.type === "monitor-edit")
+  ) {
+    return node.action.monitorId;
+  }
+  return null;
+}
+
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -237,6 +259,7 @@ export function ServicesPanel({
   const [formError, setFormError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [diagnoseBusy, setDiagnoseBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
@@ -366,6 +389,17 @@ export function ServicesPanel({
       toggleEdit(action.monitorId);
       return;
     }
+    if (action.type === "diagnose") {
+      setDiagnoseBusy(true);
+      rpc.call("escalate", { note: action.topic }).then(
+        () => setDiagnoseBusy(false),
+        (cause: unknown) => {
+          setDiagnoseBusy(false);
+          setLoadError(errorMessage(cause));
+        },
+      );
+      return;
+    }
     if (action.type === "refresh") load();
   };
 
@@ -485,6 +519,19 @@ export function ServicesPanel({
         <GenuiRenderer spec={spec} bare onAction={handleSpecAction} />
       ) : (
         <>
+          {spec.kind === "stack"
+            ? spec.children
+                .filter((child) => child.kind === "card" && specCardMonitorId(child) === null)
+                .map((child, index) => (
+                  <GenuiRenderer
+                    key={`spec-extra-${index}`}
+                    spec={child}
+                    bare
+                    onAction={handleSpecAction}
+                    disabledForAction={(action) => action.type === "diagnose" && diagnoseBusy}
+                  />
+                ))
+            : null}
           <div className="flex items-baseline justify-between gap-2 px-1">
             <h2 className="text-sm font-medium">Monitors</h2>
             {downCount > 0 ? (
@@ -496,11 +543,10 @@ export function ServicesPanel({
             const editing = editingId === id;
             const confirmingDelete = confirmDeleteId === id;
             const cardNode =
-              spec.kind === "stack" &&
-              spec.children[index] !== undefined &&
-              spec.children[index].kind === "card" &&
-              spec.children[index].title === view.monitor.name
-                ? spec.children[index]
+              spec.kind === "stack"
+                ? spec.children.find(
+                    (child) => child.kind === "card" && specCardMonitorId(child) === id,
+                  )
                 : undefined;
             const filtered =
               cardNode === undefined
