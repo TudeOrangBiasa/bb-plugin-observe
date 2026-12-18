@@ -15,8 +15,11 @@ import type {
   DashboardPoint,
   GuardEvent,
   HistoryPoint,
+  MachineRef,
   MetricPoint,
   MonitorState,
+  Plan,
+  ReliefResult,
   MonitorWithUptime,
   Pressure,
   ProcessKind,
@@ -1259,4 +1262,134 @@ export function buildServicesSpec(input: ServicesSpecInput): UiNode {
   }
 
   return { kind: "stack", children: cards };
+}
+
+/* ------------------------------------------------------------------ */
+/* machine choice and stale-data error callout (client shell)          */
+/* ------------------------------------------------------------------ */
+
+function boundChoiceText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * Machine switcher as a spec `choice` node: the panel shell (app.tsx)
+ * renders it in the machine bar and routes the emitted
+ * `{type:"choice", id:"machine", value}` action back to its existing
+ * selected-machine setter. Unreachable machines keep the handwritten
+ * select's " (unreachable)" suffix. Options are capped at the schema
+ * bound of 50 with the selected machine always preserved, values are
+ * deduplicated, and every string is truncated to its schema bound so
+ * the output always parses.
+ */
+export function buildMachineChoiceSpec(input: {
+  machines: readonly MachineRef[];
+  selectedId: string;
+}): UiNode {
+  const { machines } = input;
+  const wanted =
+    input.selectedId !== ""
+      ? input.selectedId
+      : machines[0] !== undefined && machines[0].id !== ""
+        ? machines[0].id
+        : "local";
+  const selectedId = boundChoiceText(wanted, 128);
+  const optionFor = (machine: MachineRef): { value: string; label: string } => {
+    const value = boundChoiceText(machine.id !== "" ? machine.id : selectedId, 128);
+    const baseName = machine.name !== "" ? machine.name : value;
+    return {
+      value,
+      label: boundChoiceText(
+        machine.reachable === false ? `${baseName} (unreachable)` : baseName,
+        200,
+      ),
+    };
+  };
+  const seen = new Set<string>();
+  const options: Array<{ value: string; label: string }> = [];
+  for (const machine of machines.slice(0, 50)) {
+    const option = optionFor(machine);
+    if (seen.has(option.value)) continue;
+    seen.add(option.value);
+    options.push(option);
+  }
+  if (!options.some((option) => option.value === selectedId)) {
+    const selectedMachine = machines.find(
+      (machine) => boundChoiceText(machine.id, 128) === selectedId,
+    );
+    const extra =
+      selectedMachine !== undefined
+        ? optionFor(selectedMachine)
+        : { value: selectedId, label: boundChoiceText(selectedId, 200) };
+    if (options.length < 50) {
+      options.push(extra);
+    } else {
+      options[options.length - 1] = extra;
+    }
+  }
+  return { kind: "choice", label: "Machine", options, value: selectedId, actionId: "machine" };
+}
+
+/**
+ * Stale-data error as a spec `callout` node, so a failed refresh renders
+ * above the last good page content instead of replacing it. Both
+ * contexts deliberately render the same callout in this slice: the
+ * panel already says what could not be read in the body, and the
+ * parameter keeps call sites explicit about which refresh failed.
+ * The body is truncated to 300 chars (with an ellipsis marker) to stay
+ * inside the callout schema bound.
+ */
+export function buildErrorCalloutSpec(error: string, context: "overview" | "spec"): UiNode {
+  void context;
+  const body = error.length > 300 ? `${error.slice(0, 299)}…` : error;
+  return {
+    kind: "callout",
+    tone: "critical",
+    title: "Could not refresh",
+    body,
+    dismissActionId: "dismiss-error",
+  };
+}
+
+/** Relief plan totals as a spec card (display only; candidate selection and
+ *  the Free/Dry-run actions stay handwritten in ReliefPanel). */
+export function buildReliefSummarySpec(plan: Plan): UiNode {
+  return {
+    kind: "card",
+    title: "Plan summary",
+    children: [
+      {
+        kind: "row",
+        children: [
+          { kind: "metric", label: "Safe to free", value: formatBytes(plan.safeBytes), tone: "good" },
+          { kind: "metric", label: "Disruptive", value: formatBytes(plan.disruptiveBytes), tone: "warn" },
+        ],
+      },
+    ],
+  };
+}
+
+/** Relief outcome as a spec card. Pure display: no action nodes, no RPC. */
+export function buildReliefResultSpec(result: ReliefResult, fromPreviousPlan: boolean): UiNode {
+  const verb = result.dryRun ? "would be released" : "released";
+  return {
+    kind: "card",
+    title: result.dryRun ? "Dry run result" : "Applied result",
+    children: [
+      {
+        kind: "text",
+        body: `${result.succeeded} succeeded, ${result.failed} failed, ${formatBytes(result.bytesFreed)} ${verb}${fromPreviousPlan ? " (previous plan)" : ""}.`,
+        size: "sm",
+      },
+      {
+        kind: "rows",
+        rows: result.items.map((item) => ({
+          label: item.label,
+          valueText: item.ok ? "ok" : "failed",
+          sub: item.detail,
+          tone: item.ok ? ("good" as const) : ("warn" as const),
+        })),
+      },
+    ],
+  };
 }

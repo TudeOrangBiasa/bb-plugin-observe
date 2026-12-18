@@ -13,7 +13,12 @@ import { cn } from "@/lib/utils";
 import { LevelPill, StatTile } from "@/components/meter";
 import { EmptyState } from "@/components/consumers";
 import { GenuiRenderer } from "@/components/genui-renderer";
-import { HISTORY_DEFAULT_RANGE_MS, buildHeroSpec } from "@/lib/ui-builder";
+import {
+  HISTORY_DEFAULT_RANGE_MS,
+  buildErrorCalloutSpec,
+  buildHeroSpec,
+  buildMachineChoiceSpec,
+} from "@/lib/ui-builder";
 import type { UiAction, UiNode } from "@/lib/ui-spec";
 import { ReliefPanel } from "@/components/relief-panel";
 import { ServicesPanel } from "@/components/services-panel";
@@ -314,6 +319,13 @@ function BallastPage() {
   const [result, setResult] = useState<ReliefResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [escalating, setEscalating] = useState(false);
+  // Exact string of the overview error the user dismissed via the spec
+  // callout; the callout stays hidden while the current error matches it.
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  // Action failures (relieve / plan rebuild) surface as a dismissible callout
+  // instead of being swallowed; cleared by the next successful action.
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [dismissedActionError, setDismissedActionError] = useState<string | null>(null);
   const isRemote =
     selectedMachineId !== "local" ||
     (data !== null && data.machine !== undefined && data.machine !== "local");
@@ -340,8 +352,12 @@ function BallastPage() {
       (next) => {
         setPlan(next);
         setBusy(false);
+        setActionError(null);
       },
-      () => setBusy(false),
+      (cause: unknown) => {
+        setBusy(false);
+        setActionError(cause instanceof Error ? cause.message : String(cause));
+      },
     );
   }, [rpc, isRemote]);
 
@@ -353,12 +369,16 @@ function BallastPage() {
         (next) => {
           setResult(next);
           setBusy(false);
+          setActionError(null);
           if (!dryRun) {
             reload();
             refreshPlan();
           }
         },
-        () => setBusy(false),
+        (cause: unknown) => {
+          setBusy(false);
+          setActionError(cause instanceof Error ? cause.message : String(cause));
+        },
       );
     },
     [rpc, reload, refreshPlan, isRemote],
@@ -402,15 +422,28 @@ function BallastPage() {
         case "diagnose":
           diagnose(action.topic);
           break;
+        case "choice":
+          if (action.id === "machine") {
+            setSelectedMachineId(action.value);
+            setPlan(null);
+            setResult(null);
+          }
+          break;
+        case "dismiss":
+          if (action.id === "dismiss-error") {
+            if (error !== null) setDismissedError(error);
+            if (actionError !== null) setDismissedActionError(actionError);
+          }
+          break;
         case "monitor-toggle":
         case "monitor-edit":
           break;
       }
     },
-    [reload, reloadSpec, refreshPlan, diagnose],
+    [reload, reloadSpec, refreshPlan, diagnose, error, actionError],
   );
 
-  if (error !== null) {
+  if (error !== null && data === null) {
     return (
       <EmptyState
         icon="AlertTriangle"
@@ -430,26 +463,13 @@ function BallastPage() {
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2 md:px-5">
-        <label className="text-xs font-medium text-muted-foreground" htmlFor="ballast-machine">
-          Machine
-        </label>
-        <select
-          id="ballast-machine"
-          value={selectedMachineId}
-          onChange={(event) => {
-            setSelectedMachineId(event.target.value);
-            setPlan(null);
-            setResult(null);
-          }}
-          className="h-7 w-56 max-w-full rounded-md border border-input bg-transparent px-2 text-xs"
-        >
-          {machines.map((machine) => (
-            <option key={machine.id} value={machine.id}>
-              {machine.name}
-              {machine.reachable === false ? " (unreachable)" : ""}
-            </option>
-          ))}
-        </select>
+        <div className="flex items-center gap-2">
+          <GenuiRenderer
+            spec={buildMachineChoiceSpec({ machines, selectedId: selectedMachineId })}
+            bare
+            onAction={handleSpecAction}
+          />
+        </div>
         <span className="truncate text-xs text-muted-foreground">
           {data.machineName ?? selectedMachine?.name}
           {data.samplingSource !== undefined ? ` · ${data.samplingSource}` : ""}
@@ -489,6 +509,26 @@ function BallastPage() {
           </button>
         ))}
       </nav>
+
+      {error !== null && error !== dismissedError ? (
+        <div className="shrink-0 px-4 pt-3 md:px-5">
+          <GenuiRenderer
+            spec={buildErrorCalloutSpec(error, "overview")}
+            bare
+            onAction={handleSpecAction}
+          />
+        </div>
+      ) : null}
+
+      {actionError !== null && actionError !== dismissedActionError ? (
+        <div className="shrink-0 px-4 pt-3 md:px-5">
+          <GenuiRenderer
+            spec={buildErrorCalloutSpec(actionError, "spec")}
+            bare
+            onAction={handleSpecAction}
+          />
+        </div>
+      ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {/* Overview / Threads / Activity render from the server-built UI spec.

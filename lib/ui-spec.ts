@@ -31,7 +31,11 @@ export type UiAction =
   | { type: "monitor-edit"; monitorId: number }
   | { type: "plan-refresh" }
   /** Hand the topic to an agent via the existing escalate RPC (note=topic). */
-  | { type: "diagnose"; topic: string };
+  | { type: "diagnose"; topic: string }
+  /** Emitted by a `choice` node: the host routes by `id` (e.g. "machine"). */
+  | { type: "choice"; id: string; value: string }
+  /** Emitted by a `callout` node dismiss button: the host routes by `id`. */
+  | { type: "dismiss"; id: string };
 
 /** Phase 5 chart threshold line: a horizontal rule at `value` in series units. */
 export interface ChartThreshold {
@@ -104,7 +108,15 @@ export type UiNode =
       action: UiAction;
       variant?: "default" | "secondary" | "outline" | "ghost" | "destructive";
       ariaLabel?: string;
-    };
+    }
+  | {
+      kind: "choice";
+      label?: string;
+      options: Array<{ value: string; label: string }>;
+      value: string;
+      actionId: string;
+    }
+  | { kind: "callout"; tone?: SpecTone; title?: string; body: string; dismissActionId?: string };
 
 const shortText = z.string().max(200);
 const bodyText = z.string().max(1000);
@@ -130,6 +142,14 @@ export const uiActionSchema: z.ZodType<UiAction> = z.discriminatedUnion("type", 
   z.object({ type: z.literal("monitor-edit"), monitorId: z.number().int().positive() }).strict(),
   z.object({ type: z.literal("plan-refresh") }).strict(),
   z.object({ type: z.literal("diagnose"), topic: z.string().min(1).max(80) }).strict(),
+  z
+    .object({
+      type: z.literal("choice"),
+      id: z.string().min(1).max(80),
+      value: z.string().min(1).max(128),
+    })
+    .strict(),
+  z.object({ type: z.literal("dismiss"), id: z.string().min(1).max(80) }).strict(),
 ]) as unknown as z.ZodType<UiAction>;
 
 const childrenSchema = (): z.ZodType<UiNode[]> =>
@@ -303,6 +323,39 @@ const buttonNodeSchema = z
   })
   .strict();
 
+const choiceNodeSchema = z
+  .object({
+    kind: z.literal("choice"),
+    label: shortText.optional(),
+    options: z
+      .array(
+        z
+          .object({
+            value: z.string().min(1).max(128),
+            label: z.string().min(1).max(200),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(50),
+    value: z.string().min(1).max(128),
+    actionId: z.string().min(1).max(80),
+  })
+  .strict()
+  .refine((choice) => new Set(choice.options.map((option) => option.value)).size === choice.options.length, {
+    message: "choice option values must be unique",
+  });
+
+const calloutNodeSchema = z
+  .object({
+    kind: z.literal("callout"),
+    tone: specToneSchema.optional(),
+    title: shortText.optional(),
+    body: bodyText,
+    dismissActionId: z.string().min(1).max(80).optional(),
+  })
+  .strict();
+
 export const uiNodeSchema: z.ZodType<UiNode> = z.discriminatedUnion("kind", [
   cardNodeSchema,
   rowNodeSchema,
@@ -319,6 +372,8 @@ export const uiNodeSchema: z.ZodType<UiNode> = z.discriminatedUnion("kind", [
   heatmapNodeSchema,
   rowsNodeSchema,
   buttonNodeSchema,
+  choiceNodeSchema,
+  calloutNodeSchema,
 ]) as unknown as z.ZodType<UiNode>;
 
 /** Children of a container node, or an empty list for leaves/unknowns. */

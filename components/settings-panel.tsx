@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -7,6 +7,10 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import type { Config, ConfigPatch, ProjectRef } from "@/lib/contract";
 import type { rpcContract } from "@/server";
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
 
 function Section({
   title,
@@ -62,15 +66,20 @@ function NumberField({
   value,
   suffix,
   onCommit,
+  resetSignal,
 }: {
   label: string;
   hint?: string;
   value: number;
   suffix?: string;
   onCommit: (next: number) => void;
+  // Bumped by the parent when a save fails. The saved value itself does not
+  // change on failure, so the value effect alone would never resync the
+  // draft and the field would keep showing the unsaved text indefinitely.
+  resetSignal: number;
 }) {
   const [draft, setDraft] = useState(String(value));
-  useEffect(() => setDraft(String(value)), [value]);
+  useEffect(() => setDraft(String(value)), [value, resetSignal]);
   return (
     <label className="flex items-baseline justify-between gap-3">
       <span className="min-w-0">
@@ -106,6 +115,7 @@ function TextField({
   placeholder,
   multiline,
   onCommit,
+  resetSignal,
 }: {
   label: string;
   hint?: string;
@@ -113,9 +123,10 @@ function TextField({
   placeholder?: string;
   multiline?: boolean;
   onCommit: (next: string) => void;
+  resetSignal: number;
 }) {
   const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
+  useEffect(() => setDraft(value), [value, resetSignal]);
   return (
     <label className="block">
       <span className="block text-sm">{label}</span>
@@ -173,30 +184,82 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
   const [config, setConfig] = useState<Config | null>(null);
   const [projects, setProjects] = useState<ProjectRef[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [draftReset, setDraftReset] = useState(0);
+  // Sequence of config patches issued. Responses are applied only for the
+  // latest patch: without this, a slow earlier failure landing after a
+  // later success re-displays an error that has already recovered, and a
+  // slow earlier success reverts the controls to the older saved value.
+  const patchSeqRef = useRef(0);
+
+  const loadConfig = useCallback(() => {
+    rpc.call("config").then(
+      (loaded) => {
+        setConfig(loaded);
+        setError(null);
+      },
+      (cause: unknown) => setError(errorMessage(cause)),
+    );
+  }, [rpc]);
+
+  const loadProjects = useCallback(() => {
+    rpc.call("projects").then(
+      (result) => {
+        setProjects(result.projects);
+        setProjectsError(null);
+      },
+      // A failed project list used to be swallowed, leaving the escalation
+      // select with no option for the saved project and no way to retry.
+      (cause: unknown) => setProjectsError(errorMessage(cause)),
+    );
+  }, [rpc]);
 
   useEffect(() => {
-    rpc.call("config").then(setConfig, (cause: unknown) =>
-      setError(cause instanceof Error ? cause.message : String(cause)),
-    );
-    rpc.call("projects").then((result) => setProjects(result.projects), () => {});
-  }, [rpc]);
+    loadConfig();
+    loadProjects();
+  }, [loadConfig, loadProjects]);
 
   const patch = useCallback(
     (next: ConfigPatch) => {
+      const seq = ++patchSeqRef.current;
       rpc.call("configSet", next).then(
         (updated) => {
+          if (patchSeqRef.current !== seq) return;
           setConfig(updated);
           setError(null);
           onChanged?.();
         },
-        (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)),
+        (cause: unknown) => {
+          if (patchSeqRef.current !== seq) return;
+          setError(errorMessage(cause));
+          // Saved config did not change, so resync every draft field back
+          // to it instead of leaving unsaved text on screen.
+          setDraftReset((current) => current + 1);
+        },
       );
     },
     [rpc, onChanged],
   );
 
   if (error !== null && config === null) {
-    return <p className="px-4 py-6 text-sm text-destructive md:px-5">{error}</p>;
+    return (
+      <div className="px-4 py-6 md:px-5">
+        <p className="text-sm text-destructive">{error}</p>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="mt-3"
+          onClick={() => {
+            setError(null);
+            loadConfig();
+            loadProjects();
+          }}
+        >
+          Retry
+        </Button>
+      </div>
+    );
   }
   if (config === null) {
     return <p className="px-4 py-6 text-sm text-muted-foreground md:px-5">Loading settings…</p>;
@@ -220,6 +283,7 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           value={config.thresholds.minHeadroomGb}
           suffix="GB"
           onCommit={(minHeadroomGb) => patch({ thresholds: { minHeadroomGb } })}
+          resetSignal={draftReset}
         />
         <NumberField
           label="Paging in"
@@ -227,24 +291,28 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           value={config.thresholds.swapRateMbPerMin}
           suffix="MB/min"
           onCommit={(swapRateMbPerMin) => patch({ thresholds: { swapRateMbPerMin } })}
+          resetSignal={draftReset}
         />
         <NumberField
           label="Watch at"
           value={config.thresholds.watchPercent}
           suffix="% used"
           onCommit={(watchPercent) => patch({ thresholds: { watchPercent } })}
+          resetSignal={draftReset}
         />
         <NumberField
           label="Warn at"
           value={config.thresholds.warnPercent}
           suffix="% used"
           onCommit={(warnPercent) => patch({ thresholds: { warnPercent } })}
+          resetSignal={draftReset}
         />
         <NumberField
           label="Critical at"
           value={config.thresholds.criticalPercent}
           suffix="% used"
           onCommit={(criticalPercent) => patch({ thresholds: { criticalPercent } })}
+          resetSignal={draftReset}
         />
         <NumberField
           label="Check every"
@@ -252,6 +320,7 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           value={config.sampleSeconds}
           suffix="seconds"
           onCommit={(sampleSeconds) => patch({ sampleSeconds })}
+          resetSignal={draftReset}
         />
       </Section>
 
@@ -265,6 +334,7 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           value={config.idleMinutes}
           suffix="minutes"
           onCommit={(idleMinutes) => patch({ idleMinutes })}
+          resetSignal={draftReset}
         />
         <TextField
           label="Protected ports"
@@ -272,6 +342,7 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           placeholder="3000, 5173, 8080-8090"
           value={config.protectedPorts}
           onCommit={(protectedPorts) => patch({ protectedPorts })}
+          resetSignal={draftReset}
         />
         <TextField
           label="Protected processes"
@@ -280,6 +351,7 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           multiline
           value={config.exemptPatterns}
           onCommit={(exemptPatterns) => patch({ exemptPatterns })}
+          resetSignal={draftReset}
         />
       </Section>
 
@@ -299,6 +371,7 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
             value={config.throttleLimit}
             suffix="threads"
             onCommit={(throttleLimit) => patch({ throttleLimit })}
+            resetSignal={draftReset}
           />
         ) : null}
         {config.throttledFrom === null ? null : (
@@ -347,28 +420,47 @@ export function SettingsPanel({ onChanged }: { onChanged?: () => void }) {
           hint="At critical, and only when there is something it could actually do. Starts one thread, at most once every 20 minutes, and runs it unattended with full permissions so it does not stall on an approval nobody is there to give."
         />
         {config.agentEscalation ? (
-          <label className="block">
-            <span className="block text-sm">Escalation project</span>
-            <select
-              value={config.escalationProjectId ?? ""}
-              onChange={(event) =>
-                patch({ escalationProjectId: event.target.value === "" ? null : event.target.value })
-              }
-              className="mt-1.5 h-7 w-full rounded-md border border-input bg-transparent px-2 text-xs"
-            >
-              <option value="">Choose a project…</option>
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.name}
-                </option>
-              ))}
-            </select>
-            {config.escalationProjectId === null ? (
-              <span className="mt-1 block text-xs text-destructive/80">
-                Without a project the guard logs the escalation and does nothing.
+          <>
+            <label className="block">
+              <span className="block text-sm">Escalation project</span>
+              <select
+                value={config.escalationProjectId ?? ""}
+                onChange={(event) =>
+                  patch({ escalationProjectId: event.target.value === "" ? null : event.target.value })
+                }
+                className="mt-1.5 h-7 w-full rounded-md border border-input bg-transparent px-2 text-xs"
+              >
+                <option value="">Choose a project…</option>
+                {/* The select is controlled from the saved config, so the
+                    saved id needs a matching option even while the project
+                    list has not loaded, failed to load, or no longer
+                    contains it. Without one the browser shows a blank
+                    selection that diverges from the saved value. */}
+                {config.escalationProjectId !== null &&
+                !projects.some((project) => project.id === config.escalationProjectId) ? (
+                  <option value={config.escalationProjectId}>{config.escalationProjectId}</option>
+                ) : null}
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+              {config.escalationProjectId === null ? (
+                <span className="mt-1 block text-xs text-destructive/80">
+                  Without a project the guard logs the escalation and does nothing.
+                </span>
+              ) : null}
+            </label>
+            {projectsError === null ? null : (
+              <span className="flex flex-wrap items-center gap-2 text-xs text-destructive/80">
+                <span>Could not load projects: {projectsError}</span>
+                <button type="button" className="underline" onClick={() => loadProjects()}>
+                  Retry
+                </button>
               </span>
-            ) : null}
-          </label>
+            )}
+          </>
         ) : null}
       </Section>
 

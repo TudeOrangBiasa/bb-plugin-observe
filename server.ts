@@ -1398,9 +1398,10 @@ export default async function plugin(bb: BbPluginApi) {
       historyMeta = { resolutionMs: series.resolutionMs, source: series.source };
     }
     const latestRates = store.latestRates(machineKey);
+    const ringPoints = dashboardHistory.points(machineKey);
     const dashboardPoints =
-      rangeMs === HISTORY_DEFAULT_RANGE_MS
-        ? dashboardHistory.points(machineKey)
+      rangeMs === HISTORY_DEFAULT_RANGE_MS && ringPoints.length >= 2
+        ? ringPoints
         : (metricPoints ?? []).map(dashboardPointFromMetricPoint);
     return buildOverviewSpec({
       pressure: snap.pressure,

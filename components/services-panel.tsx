@@ -1,7 +1,7 @@
 // Ballast service monitors (Phase 2): user-defined HTTP(S) targets the
 // local guard probes on an interval. Local-host probes only: when a remote
 // machine is selected this panel is read-only, mirroring the Relief tab.
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -88,12 +88,14 @@ function MonitorEditForm({
   errorText,
   onCancel,
   onSave,
+  onDirty,
 }: {
   view: MonitorView;
   busy: boolean;
   errorText: string | null;
   onCancel: () => void;
   onSave: (draft: MonitorDraft) => void;
+  onDirty: () => void;
 }) {
   const { monitor } = view;
   const idPrefix = `ballast-monitor-edit-${monitor.id}`;
@@ -128,6 +130,17 @@ function MonitorEditForm({
     });
   };
 
+  // Editing any field supersedes the last validation/server error: the text
+  // described the previous draft, so keeping it visible while the user fixes
+  // the draft is exactly the sticky-error bug. Resubmitting re-derives it.
+  const changed =
+    (apply: (value: string) => void) =>
+    (event: ChangeEvent<HTMLInputElement>) => {
+      apply(event.target.value);
+      setLocalError(null);
+      onDirty();
+    };
+
   const labelClass = "block text-xs font-medium text-muted-foreground";
   const inputClass = "mt-1 h-8";
   const shownError = localError ?? errorText;
@@ -143,7 +156,7 @@ function MonitorEditForm({
             id={`${idPrefix}-name`}
             value={name}
             className={inputClass}
-            onChange={(event) => setName(event.target.value)}
+            onChange={changed(setName)}
           />
         </div>
         <div>
@@ -157,7 +170,7 @@ function MonitorEditForm({
             autoCapitalize="off"
             spellCheck={false}
             className={inputClass}
-            onChange={(event) => setUrl(event.target.value)}
+            onChange={changed(setUrl)}
           />
         </div>
       </div>
@@ -171,7 +184,7 @@ function MonitorEditForm({
             value={intervalDraft}
             inputMode="numeric"
             className={cn(inputClass, "tabular-nums")}
-            onChange={(event) => setIntervalDraft(event.target.value)}
+            onChange={changed(setIntervalDraft)}
           />
         </div>
         <div>
@@ -183,7 +196,7 @@ function MonitorEditForm({
             value={expectedMinDraft}
             inputMode="numeric"
             className={cn(inputClass, "tabular-nums")}
-            onChange={(event) => setExpectedMinDraft(event.target.value)}
+            onChange={changed(setExpectedMinDraft)}
           />
         </div>
         <div>
@@ -195,7 +208,7 @@ function MonitorEditForm({
             value={expectedMaxDraft}
             inputMode="numeric"
             className={cn(inputClass, "tabular-nums")}
-            onChange={(event) => setExpectedMaxDraft(event.target.value)}
+            onChange={changed(setExpectedMaxDraft)}
           />
         </div>
         <div>
@@ -207,7 +220,7 @@ function MonitorEditForm({
             value={timeoutDraft}
             inputMode="numeric"
             className={cn(inputClass, "tabular-nums")}
-            onChange={(event) => setTimeoutDraft(event.target.value)}
+            onChange={changed(setTimeoutDraft)}
           />
         </div>
       </div>
@@ -251,6 +264,12 @@ export function ServicesPanel({
   const [monitors, setMonitors] = useState<MonitorView[]>([]);
   const [spec, setSpec] = useState<UiNode | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // Failures of the per-monitor actions (toggle, delete, diagnose) used to
+  // share loadError with the poll, so they were only cleared incidentally
+  // when a later monitorsList poll happened to succeed, and a successful
+  // diagnose (which triggers no poll) never cleared one at all. They now
+  // have their own state, cleared when the action is retried or succeeds.
+  const [actionError, setActionError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [intervalDraft, setIntervalDraft] = useState("60");
@@ -266,21 +285,33 @@ export function ServicesPanel({
 
   const load = useCallback(() => {
     if (isRemote) return;
-    rpc.call("monitorsList", {}).then(
-      (result) => {
+    // Both halves of a load cycle settle together before loadError moves.
+    // Settling them independently let a monitorsList success clear an error
+    // that the same cycle's uiSpec failure then re-set (and a uiSpec success
+    // never cleared its own failure: clearing depended on the sibling call
+    // happening to land afterwards).
+    Promise.allSettled([
+      rpc.call("monitorsList", {}),
+      // Monitor cards are spec-rendered; the handwritten shell keeps the add
+      // form, the edit form, and the two-step delete confirm around them.
+      rpc.call("uiSpec", { tab: "services" }),
+    ]).then(([monitorsResult, specResult]) => {
+      if (monitorsResult.status === "fulfilled") {
         // Defensive: strip90 is additive on the payload and not yet in the
         // contract type, hence the local MonitorView intersection above.
-        setMonitors(result.monitors as MonitorView[]);
+        setMonitors(monitorsResult.value.monitors as MonitorView[]);
+      }
+      if (specResult.status === "fulfilled") {
+        setSpec(specResult.value.spec);
+      }
+      if (monitorsResult.status === "fulfilled" && specResult.status === "fulfilled") {
         setLoadError(null);
-      },
-      (cause: unknown) => setLoadError(errorMessage(cause)),
-    );
-    // Monitor cards are spec-rendered; the handwritten shell keeps the add
-    // form, the edit form, and the two-step delete confirm around them.
-    rpc.call("uiSpec", { tab: "services" }).then(
-      (result) => setSpec(result.spec),
-      (cause: unknown) => setLoadError(errorMessage(cause)),
-    );
+      } else if (monitorsResult.status === "rejected") {
+        setLoadError(errorMessage(monitorsResult.reason));
+      } else if (specResult.status === "rejected") {
+        setLoadError(errorMessage(specResult.reason));
+      }
+    });
   }, [rpc, isRemote]);
 
   useEffect(() => {
@@ -292,6 +323,46 @@ export function ServicesPanel({
   }, [load]);
 
   useRealtime("pressure", load);
+
+  // The panel stays mounted across a machine switch (only the tab unmounts
+  // it), so per-monitor UI state and errors from the local view would
+  // otherwise resurface unchanged when switching back. Reset them on entry
+  // to the remote view; the local load that follows clears data errors.
+  useEffect(() => {
+    if (!isRemote) return;
+    setLoadError(null);
+    setActionError(null);
+    setFormError(null);
+    setAdding(false);
+    setBusyId(null);
+    setDiagnoseBusy(false);
+    setConfirmDeleteId(null);
+    setEditingId(null);
+    setEditError(null);
+  }, [isRemote]);
+
+  // A monitor can disappear from the polled list without this panel deleting
+  // it (deleted elsewhere, or the list changed under an open form). Editing
+  // or confirming-delete state pointing at a vanished id must not linger:
+  // its error text would reappear for a later monitor reusing the slot.
+  useEffect(() => {
+    const exists = (id: number) => monitors.some((view) => view.monitor.id === id);
+    if (editingId !== null && !exists(editingId)) {
+      setEditingId(null);
+      setEditError(null);
+    }
+    if (confirmDeleteId !== null && !exists(confirmDeleteId)) {
+      setConfirmDeleteId(null);
+    }
+    if (busyId !== null && !exists(busyId)) {
+      setBusyId(null);
+    }
+    // A save that fails after its monitor vanished (or its form closed)
+    // would otherwise leave an editError no form is open to show or clear.
+    if (editingId === null && editError !== null) {
+      setEditError(null);
+    }
+  }, [monitors, editingId, confirmDeleteId, busyId, editError]);
 
   if (isRemote) {
     return (
@@ -373,14 +444,16 @@ export function ServicesPanel({
   const handleSpecAction = (action: UiAction) => {
     if (action.type === "monitor-toggle") {
       setBusyId(action.monitorId);
+      setActionError(null);
       rpc.call("monitorsToggle", { id: action.monitorId, enabled: action.enabled }).then(
         () => {
           setBusyId(null);
+          setActionError(null);
           load();
         },
         (cause: unknown) => {
           setBusyId(null);
-          setLoadError(errorMessage(cause));
+          setActionError(errorMessage(cause));
         },
       );
       return;
@@ -391,11 +464,17 @@ export function ServicesPanel({
     }
     if (action.type === "diagnose") {
       setDiagnoseBusy(true);
+      setActionError(null);
       rpc.call("escalate", { note: action.topic }).then(
-        () => setDiagnoseBusy(false),
+        () => {
+          setDiagnoseBusy(false);
+          // Diagnose triggers no reload, so this clear is its only recovery
+          // path from a previous action failure shown in the same banner.
+          setActionError(null);
+        },
         (cause: unknown) => {
           setDiagnoseBusy(false);
-          setLoadError(errorMessage(cause));
+          setActionError(errorMessage(cause));
         },
       );
       return;
@@ -405,28 +484,33 @@ export function ServicesPanel({
 
   const remove = (id: number) => {
     setBusyId(id);
+    setActionError(null);
     rpc.call("monitorsDelete", { id }).then(
       () => {
         setBusyId(null);
-        setConfirmDeleteId(null);
+        setActionError(null);
+        setConfirmDeleteId((current) => (current === id ? null : current));
         setEditingId((current) => (current === id ? null : current));
         setEditError(null);
         load();
       },
       (cause: unknown) => {
         setBusyId(null);
-        setLoadError(errorMessage(cause));
+        setActionError(errorMessage(cause));
       },
     );
   };
 
   const downCount = monitors.filter((view) => view.state === "down").length;
+  // An action failure is fresher and more specific than a poll failure, so
+  // it takes the single banner slot while it is present.
+  const bannerError = actionError ?? loadError;
 
   return (
     <div className="space-y-3 px-4 py-4 md:px-5">
-      {loadError === null ? null : (
+      {bannerError === null ? null : (
         <p className="rounded-md border border-destructive/40 px-3 py-2 text-xs text-destructive">
-          {loadError}
+          {bannerError}
         </p>
       )}
 
@@ -443,7 +527,10 @@ export function ServicesPanel({
                 value={name}
                 placeholder="Homelab health"
                 className="mt-1 h-8"
-                onChange={(event) => setName(event.target.value)}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setFormError(null);
+                }}
               />
             </div>
             <div>
@@ -458,7 +545,10 @@ export function ServicesPanel({
                 autoCapitalize="off"
                 spellCheck={false}
                 className="mt-1 h-8"
-                onChange={(event) => setUrl(event.target.value)}
+                onChange={(event) => {
+                  setUrl(event.target.value);
+                  setFormError(null);
+                }}
               />
             </div>
             <div>
@@ -470,7 +560,10 @@ export function ServicesPanel({
                 value={intervalDraft}
                 inputMode="numeric"
                 className="mt-1 h-8 tabular-nums"
-                onChange={(event) => setIntervalDraft(event.target.value)}
+                onChange={(event) => {
+                  setIntervalDraft(event.target.value);
+                  setFormError(null);
+                }}
               />
             </div>
             <div>
@@ -482,7 +575,10 @@ export function ServicesPanel({
                 value={expectedMinDraft}
                 inputMode="numeric"
                 className="mt-1 h-8 tabular-nums"
-                onChange={(event) => setExpectedMinDraft(event.target.value)}
+                onChange={(event) => {
+                  setExpectedMinDraft(event.target.value);
+                  setFormError(null);
+                }}
               />
             </div>
             <div>
@@ -494,7 +590,10 @@ export function ServicesPanel({
                 value={expectedMaxDraft}
                 inputMode="numeric"
                 className="mt-1 h-8 tabular-nums"
-                onChange={(event) => setExpectedMaxDraft(event.target.value)}
+                onChange={(event) => {
+                  setExpectedMaxDraft(event.target.value);
+                  setFormError(null);
+                }}
               />
             </div>
             <Button type="submit" size="sm" disabled={adding} aria-label="Add monitor">
@@ -573,11 +672,13 @@ export function ServicesPanel({
                 {editing ? (
                   <Card className="p-4">
                     <MonitorEditForm
+                      key={view.monitor.id}
                       view={view}
                       busy={busyId === id}
                       errorText={editError}
                       onCancel={() => toggleEdit(id)}
                       onSave={(draft) => saveEdit(view, draft)}
+                      onDirty={() => setEditError(null)}
                     />
                   </Card>
                 ) : null}
