@@ -1,19 +1,19 @@
-# Ballast
+# Observe
 
 Physical memory pressure for BB — what is holding your RAM, which thread took
 it, and how to shed load before the machine starts paging.
 
-![sidebar: Ballast 85%](assets/icon.svg)
+![sidebar: Observe 85%](assets/icon.svg)
 
 ## Install
 
 ```sh
-bb plugin install bb-plugin-ballast
+bb plugin install bb-plugin-observe
 ```
 
-Ballast's icon in the navigation rail carries the current RAM-used percentage
+Observe's icon in the navigation rail carries the current RAM-used percentage
 as a small badge (muted, then red, then a filled red pill as pressure climbs),
-adds a **Ballast** panel, and registers `bb ballast` plus three agent tools.
+adds a **Observe** panel, and registers `bb observe` plus three agent tools.
 
 ## Why not just read `memory_pressure`
 
@@ -21,7 +21,7 @@ Because it lies. On the machine this was written for it reported 61% free while
 the box held 5.2 GB of swap and 6 GB of compressed pages, with 1.4 GB actually
 unused — it counts inactive pages as free.
 
-Ballast reads `vm_stat` page classes and reports what Activity Monitor reports,
+Observe reads `vm_stat` page classes and reports what Activity Monitor reports,
 plus the rates that predict trouble:
 
 | | |
@@ -50,7 +50,7 @@ intervention possible: you can steer a thread, but you cannot steer a PID.
 ## The ladder
 
 Four rungs in order of cost. **All of them are off until you turn them on.**
-Ballast reports and plans on a fresh install; it stops nothing.
+Observe reports and plans on a fresh install; it stops nothing.
 
 | Rung | Costs | Fires at |
 |---|---|---|
@@ -76,7 +76,7 @@ finished.
 Refused by construction: agents, BB itself, editors, your browser, containers,
 system processes, other users' processes, anything under a minute old, anything
 on a protected port, anything matching your exempt patterns, and anything
-Ballast could not confidently classify. The plan shows refusals with their
+Observe could not confidently classify. The plan shows refusals with their
 reason rather than hiding them.
 
 `relieve` never accepts a PID — only ids minted by `plan`, re-derived against a
@@ -93,18 +93,18 @@ and idles completely when hidden.
 ## CLI
 
 ```sh
-bb ballast status              # pressure and the signals behind it
-bb ballast top --limit 20      # largest consumers, by tree and by thread
-bb ballast plan                # candidates with ids
-bb ballast relieve --safe      # dry run; add --yes to apply
-bb ballast log                 # what the guard has done
-bb ballast restore             # undo a concurrency throttle
+bb observe status              # pressure and the signals behind it
+bb observe top --limit 20      # largest consumers, by tree and by thread
+bb observe plan                # candidates with ids
+bb observe relieve --safe      # dry run; add --yes to apply
+bb observe log                 # what the guard has done
+bb observe restore             # undo a concurrency throttle
 ```
 
 ## Agent tools
 
 `ballast_status`, `ballast_plan`, `ballast_relieve`, plus a skill. While memory
-is under pressure Ballast injects the current numbers into every thread; below
+is under pressure Observe injects the current numbers into every thread; below
 the watch threshold it contributes nothing.
 
 ## Settings

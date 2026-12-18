@@ -2166,23 +2166,23 @@ export default async function plugin(bb: BbPluginApi) {
   /* ---------------- CLI ---------------- */
 
   bb.cli.register({
-    name: "ballast",
+    name: "observe",
     summary: "Show memory pressure, find what is holding it, and get it back",
     commands: [
-      { name: "status", summary: "Memory pressure and the signals behind it", usage: "bb ballast status [--machine <name|hostId>] [--json]" },
-      { name: "top", summary: "Largest consumers, by tree and by thread", usage: "bb ballast top [--limit 20] [--machine <name|hostId>] [--json]" },
-      { name: "plan", summary: "Relief candidates with ids", usage: "bb ballast plan [--refresh] [--json]" },
+      { name: "status", summary: "Memory pressure and the signals behind it", usage: "bb observe status [--machine <name|hostId>] [--json]" },
+      { name: "top", summary: "Largest consumers, by tree and by thread", usage: "bb observe top [--limit 20] [--machine <name|hostId>] [--json]" },
+      { name: "plan", summary: "Relief candidates with ids", usage: "bb observe plan [--refresh] [--json]" },
       {
         name: "relieve",
         summary: "Free memory (dry run unless --yes)",
-        usage: "bb ballast relieve [--id <id>]... [--safe] [--yes] [--json]",
+        usage: "bb observe relieve [--id <id>]... [--safe] [--yes] [--json]",
       },
-      { name: "log", summary: "What the guard has done", usage: "bb ballast log [--limit 20] [--json]" },
-      { name: "restore", summary: "Undo a concurrency throttle", usage: "bb ballast restore" },
+      { name: "log", summary: "What the guard has done", usage: "bb observe log [--limit 20] [--json]" },
+      { name: "restore", summary: "Undo a concurrency throttle", usage: "bb observe restore" },
       {
         name: "export-metrics",
         summary: "Print the Prometheus text exposition (same payload as GET /metrics)",
-        usage: "bb ballast export-metrics",
+        usage: "bb observe export-metrics",
       },
     ],
     async run(argv) {
@@ -2222,7 +2222,7 @@ export default async function plugin(bb: BbPluginApi) {
           } catch (cause) {
             return {
               exitCode: 1,
-              stderr: `bb ballast status: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+              stderr: `bb observe status: ${cause instanceof Error ? cause.message : String(cause)}\n`,
             };
           }
           if (json) {
@@ -2248,7 +2248,7 @@ export default async function plugin(bb: BbPluginApi) {
           } catch (cause) {
             return {
               exitCode: 1,
-              stderr: `bb ballast top: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+              stderr: `bb observe top: ${cause instanceof Error ? cause.message : String(cause)}\n`,
             };
           }
           if (json) {
@@ -2299,7 +2299,7 @@ export default async function plugin(bb: BbPluginApi) {
           // answer, not a usage error — say so rather than repeating the flag
           // the user just passed back at them.
           if (ids.length === 0) {
-            return ok("No safe candidates: nothing is orphaned or idle. Run `bb ballast plan` to see what is left.");
+            return ok("No safe candidates: nothing is orphaned or idle. Run `bb observe plan` to see what is left.");
           }
           const dryRun = !args.includes("--yes");
           // An id the plan never minted is refused here rather than reported as
@@ -2311,7 +2311,7 @@ export default async function plugin(bb: BbPluginApi) {
               exitCode: 1,
               stderr:
                 `Not in the current plan: ${unknown.join(", ")}\n` +
-                "Ballast only acts on ids from `bb ballast plan`. Run it again for current ids.\n",
+                "Ballast only acts on ids from `bb observe plan`. Run it again for current ids.\n",
             };
           }
           const result = await runRelief(config, ids, dryRun);

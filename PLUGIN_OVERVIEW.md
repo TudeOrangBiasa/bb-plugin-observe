@@ -6,7 +6,7 @@ was written for it reported **61% free** while the box held 5.2 GB of swap, 6 GB
 of compressed pages, and had 1.4 GB genuinely unused. It counts inactive pages
 as free, so it stays reassuring right up until everything stops.
 
-Ballast reads `vm_stat` page classes directly and reconstructs what Activity
+Observe reads `vm_stat` page classes directly and reconstructs what Activity
 Monitor shows — app memory, wired, compressed, cached files — plus the two rates
 that predict trouble: how fast the machine is paging in, and how hard the
 compressor is working.
@@ -49,14 +49,14 @@ held by it, so idle alone never makes one safe: a language server or bundler at
 0% CPU is waiting for work, not finished.
 
 Agents, BB itself, editors, your own browser, containers, long-lived tool
-services, system processes, other users' processes and anything Ballast could
+services, system processes, other users' processes and anything Observe could
 not confidently identify are refused by construction. Refusals appear in the
 plan with their reason rather than being hidden.
 
-The apply step never accepts a PID. It takes identifiers Ballast minted while
+The apply step never accepts a PID. It takes identifiers Observe minted while
 building a plan and re-derives each target from a freshly read process table
 immediately before signalling, so a recycled PID is refused rather than killed.
-The panel, the `bb ballast` command and an agent all pass through that gate.
+The panel, the `bb observe` command and an agent all pass through that gate.
 
 ## Cost
 
@@ -67,7 +67,7 @@ cached. The panel is push-driven and idles when its tab is hidden.
 
 ## Agents
 
-Ballast registers `ballast_status`, `ballast_plan` and `ballast_relieve` in
+Observe registers `ballast_status`, `ballast_plan` and `ballast_relieve` in
 every thread, plus a skill, so an agent whose build just got killed can diagnose
 it unprompted. Under pressure it injects the current numbers into every thread;
 below the watch threshold it contributes nothing.
